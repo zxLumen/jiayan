@@ -34,7 +34,7 @@ python3 tests/smoke_real.py   # 真语料冒烟：搜索/加菜/提交/汇总/�
 
 - 下厨房菜谱语料：[`xzm1999/XiaChuFang_Recipe_Corpus`](https://huggingface.co/datasets/xzm1999/XiaChuFang_Recipe_Corpus)（MIT，全量 1,520,327 条）。
 - 本地切了前 30MB（约 1.5%），清洗后 **23,004 条**、去重、含食材与步骤，平均 7.2 条食材 / 6.7 步，gzip 后 9.5MB：`data/xcf_recipes.jsonl.gz`。
-- **为什么不是实时抓下厨房**：从本机直连 `www.xiachufang.com` 的搜索/详情页一律 404 或 302 到 `/auth/humancheck_captcha/`（人机验证），不打算绕验证码，所以用公开语料离线建库。
+- **为什么不是实时抓下厨房**：从本机直连 `www.xiachufang.com` 的搜索/详情页一律 404 或 302 到 `/auth/humancheck_captcha/`（人机验证），不打算绕验证码，所以用公开语料离线建库。**2026-12-27 拍板：保持离线语料，不接实时。**
 - 语料是静态快照，不含「点赞/收藏/发布时间」等元数据；想换更大切片改 `build` 步骤重导即可。
 
 ## 食材解析规则（`server.py`）
