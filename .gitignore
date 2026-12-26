@@ -4,3 +4,10 @@ jiayan.db-wal
 *.bak-*
 __pycache__/
 .pytest_cache/
+static/img/xcf/
+data/full/*.jsonl
+data/full/*.cfg
+data/full/*.gz.tmp
+data/full/*_DONE
+data/full/DONE
+backups/

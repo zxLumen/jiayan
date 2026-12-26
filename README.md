@@ -39,11 +39,16 @@ python3 tests/smoke_real.py   # 真语料冒烟：搜索/加菜/提交/汇总/�
 - **为什么不是实时抓下厨房**：从本机直连 `www.xiachufang.com` 的搜索/详情页一律 404 或 302 到 `/auth/humancheck_captcha/`（人机验证），不打算绕验证码，所以用公开语料离线建库。**2026-12-27 拍板：保持离线语料，不接实时。**
 - 语料是静态快照，不含「点赞/收藏/发布时间」等元数据；想换更大切片改 `build` 步骤重导即可。
 
-### 图文详情（下厨房 App 公开接口采集，本地留存）
+### 图文详情（全量：23,004 条菜谱逐条匹配下厨房，本地留存）
 
-- 来源：`scripts/harvest_xcf.py` 调下厨房 App 公开接口（搜索 `/v2/search/universal_search_v2.json` + 详情 `/v2/recipes/show_v2.json`），按 200 个高频菜名/食材检索出 3,849 条候选，取热度前 **700 条** 拉全量详情。
-- 搬到本机的内容：**封面图 700 张 + 步骤图 7,249 张 + 作者头像 700 张 = 8,649 张图片**（webp，约 128MB，存 `static/img/xcf/<下厨房id>/`，服务端 `/img/xcf/...` 直出、7 天强缓存，路径穿越已拦截）；每条的 **用料明细（名称+用量）**、**分步做法（文字+配图）**、**小贴士（510 条有）**、**评分/做过/收藏/浏览/评论数**、**难度/耗时/发布时间**、**分类/荣誉标签**、**作者**、**下厨房原帖 URL**；落盘 `data/xcf_enriched.jsonl.gz`（832KB），首启幂等导入 `recipes`（`xcf_id`/`image`/`detail_json` 列）。
-- 检索时带图文详情的菜谱排序加权（+30），同名菜优先展示有图版本。
+- 来源：下厨房 App 公开接口（搜索 `/v2/search/universal_search_v2.json` + 详情 `/v2/recipes/show_v2.json`），不是网页抓取（网页端被人机验证拦截）。
+- 全量流程（`scripts/harvest_search.py` → `harvest_details.py` → `download_images.py`，三个独立进程避免 GIL 互抢）：
+  1. **搜索**：语料 23,004 条去重得 21,289 个菜名，逐个搜索取最匹配一条：精确同名 **17,486**、规范化同名 233、修补 50、近似 top1 **3,519**、无结果 1（`下饭菜`，保留纯文本）。
+  2. **详情**：实际用到 **20,503 条**下厨房菜谱详情（20,505 条落盘），覆盖 **23,003 / 23,004** 道菜（99.996%）。近似匹配的菜在详情页会标注「下厨房对应原谱：《…》（近似匹配）」，不冒充原谱。
+  3. **图片**：**封面 20,497 张 + 步骤图 135,048 张 + 作者头像 20,500 张 = 176,054 个引用**（实际 18.1 万个 webp 文件，约 **1.8GB**，存 `static/img/xcf/<下厨房id>/`；`/img/xcf/...` 直出 + 7 天强缓存；路径穿越已拦截）。个别图片 CDN 已失效（31 个引用）已自动置空不出破图。
+- 每条详情搬到本机的内容：**用料明细（名称+用量，154,200 条）**、**分步做法（156,841 步，多数带步骤图）**、**小贴士（11,249 条）**、**评分（8,073 条）/ 做过·收藏·浏览·评论数**、**难度/耗时/发布时间**、**分类/荣誉标签**、**作者+头像**、**下厨房原帖 URL**。
+- 落盘：`data/full/search.jsonl.gz`（菜名→下厨房 id 匹配表，1.07MB）、`details.jsonl.gz`（20,505 条详情，19.8MB）、`img_jobs.jsonl.gz`（图片清单，4.2MB）。`import_full_details()` 首启幂等挂载到 `recipes`（`xcf_id`/`image`/`detail_json` 列），约 7s。图片目录不入 git（`.gitignore`），可用 `scripts/download_images.py` 按清单补回。
+- 检索：全部 2.3 万条菜谱常驻内存做内存检索（warm ~35ms/次，冷启动首次 ~0.8s 装载）；带图文详情的排序 +30，同名菜优先展示有图版本。
 - 版权归原作者所有，仅家庭自用；页面保留「下厨房原帖 ↗」外链署名。
 
 ## 食材解析规则（`server.py`）
@@ -65,15 +70,22 @@ python3 tests/smoke_real.py   # 真语料冒烟：搜索/加菜/提交/汇总/�
 ```
 server.py               服务 + 解析/汇总/检索逻辑
 static/index.html       单页前端（四页签，无外链）
-static/img/xcf/<id>/    下厨房图文详情：cover.webp / stepN.webp / author.webp
+static/img/xcf/<id>/    全量下厨房图片：cover.webp / stepN.webp / author.webp（18.1 万文件 / 1.8GB，不入 git）
 data/xcf_recipes.jsonl.gz   下厨房语料切片（23,004 条）
-data/xcf_enriched.jsonl.gz  图文详情 700 条（封面/步骤图/用料用量/小贴士/评分…）
-scripts/harvest_xcf.py  图文采集脚本（可续采：--queries 200 --target 700）
+data/full/search.jsonl.gz   21,289 个菜名 → 下厨房 id 匹配表
+data/full/details.jsonl.gz  20,505 条下厨房图文详情
+data/full/img_jobs.jsonl.gz 17.6 万条图片下载清单
+scripts/harvest_search.py   全量采集①：逐菜名搜索匹配
+scripts/harvest_details.py  全量采集②：拉详情+登记图片任务
+scripts/download_images.py  全量采集③：下载图片（keep-alive 连接池）
+scripts/repair_unmatched.py 修补无匹配的长尾菜名
+scripts/harvest_xcf.py      早期 700 条版采集脚本（保留）
+data/xcf_enriched.jsonl.gz  早期 700 条图文（已被全量取代，兼容保留）
 tests/test_app.py       14 个测试
 tests/smoke_real.py     真语料+图文端到端冒烟
 deploy/jiayan.service   systemd 单元
 deploy/jiayan.caddy     Caddy 站点块（已发布 jiayan.zxlumen.cn）
-jiayan.db               运行时生成（已 gitignore）
+jiayan.db               运行时生成（已 gitignore，全量图文后约 135MB）
 ```
 
 ## 发布 / 回滚（2026-12-27 已执行）

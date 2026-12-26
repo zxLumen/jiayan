@@ -27,6 +27,12 @@ CORPUS_PATH = os.environ.get(
 ENRICHED_PATH = os.environ.get(
     "JIAYAN_ENRICHED", os.path.join(ROOT, "data", "xcf_enriched.jsonl.gz")
 )
+FULL_MAP_PATH = os.environ.get(
+    "JIAYAN_FULL_MAP", os.path.join(ROOT, "data", "full", "search.jsonl.gz")
+)
+FULL_DETAILS_PATH = os.environ.get(
+    "JIAYAN_FULL_DETAILS", os.path.join(ROOT, "data", "full", "details.jsonl.gz")
+)
 STATIC_INDEX = os.path.join(ROOT, "static", "index.html")
 STATIC_IMG_DIR = os.path.join(ROOT, "static", "img")
 HOST = os.environ.get("JIAYAN_HOST", "127.0.0.1")
@@ -427,8 +433,10 @@ def _migrate(conn: sqlite3.Connection):
                      ("adapted_from", "INTEGER")):
         if col not in cols:
             conn.execute(f"ALTER TABLE recipes ADD COLUMN {col} {ddl}")
-    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_recipes_xcf_id"
-                 " ON recipes(xcf_id) WHERE xcf_id IS NOT NULL")
+    # xcf_id 允许多个同名语料条目共用同一份下厨房详情（全量图文后不再唯一）
+    conn.execute("DROP INDEX IF EXISTS idx_recipes_xcf_id")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_xcf_id_nu ON recipes(xcf_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_name ON recipes(name)")
 
 
 def import_enriched(conn: sqlite3.Connection, path: str) -> int:
@@ -474,6 +482,83 @@ def import_enriched(conn: sqlite3.Connection, path: str) -> int:
     return n_new
 
 
+def import_full_details(conn: sqlite3.Connection, map_path: str, details_path: str) -> int:
+    """全量图文挂载：按菜名把 data/full 的匹配结果/详情写到每条语料菜谱上。幂等（meta 标记）。"""
+    if not (map_path and details_path and os.path.exists(map_path) and os.path.exists(details_path)):
+        return 0
+    row = conn.execute("SELECT v FROM meta WHERE k='full_imported_v1'").fetchone()
+    if row and row["v"] == "1":
+        return 0
+    t0 = time.time()
+    def _open(path):
+        return gzip.open(path, "rt", encoding="utf-8") if path.endswith(".gz") \
+            else open(path, encoding="utf-8")
+    mapping = {}
+    with _open(map_path) as f:
+        for line in f:
+            try:
+                m = json.loads(line)
+                mapping[m["q"]] = m
+            except Exception:
+                continue
+    details = {}
+    with _open(details_path) as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+                details[str(r["id"])] = r
+            except Exception:
+                continue
+    # 清掉旧版 700 条独立图文条目（未被家宴引用的），统一挂到语料条目上
+    conn.execute("DELETE FROM recipes WHERE xcf_id IS NOT NULL"
+                 " AND id NOT IN (SELECT recipe_id FROM event_dishes)")
+    rows = conn.execute(
+        "SELECT id, name, description FROM recipes WHERE source='xcf' AND xcf_id IS NULL").fetchall()
+    n_ok = n_exact = n_none = 0
+    for r in rows:
+        m = mapping.get(r["name"])
+        if not m:
+            n_none += 1
+            continue
+        rec = details.get(str(m.get("id")))
+        used_id = str(m.get("id"))
+        match_kind = m.get("match")
+        if not rec:
+            # 主匹配的菜谱已下架/缺失时，回退到候选里的其它 id
+            for cid, _nm in (m.get("cands") or []):
+                if str(cid) in details:
+                    rec = details[str(cid)]
+                    used_id = str(cid)
+                    match_kind = "fallback"
+                    break
+        if not rec:
+            n_none += 1
+            continue
+        detail = dict(rec)
+        detail["_match"] = match_kind
+        detail["_matched_for"] = r["name"]
+        desc = r["description"] if (r["description"] or "").strip() else (rec.get("desc") or "")[:2000]
+        conn.execute(
+            "UPDATE recipes SET xcf_id=?, image=?, detail_json=?, author=?, description=?"
+            " WHERE id=?",
+            (used_id, rec.get("cover") or "",
+             json.dumps(detail, ensure_ascii=False),
+             (rec.get("author") or "")[:40], desc, r["id"]))
+        n_ok += 1
+        if match_kind in ("exact", "loose"):
+            n_exact += 1
+    conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('full_imported_v1','1')")
+    conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('full_imported_stats',?)",
+                 (json.dumps({"updated": n_ok, "exact": n_exact, "none": n_none,
+                              "mapping": len(mapping), "details": len(details)}),))
+    conn.commit()
+    global _enriched_cache
+    _enriched_cache = None
+    print(f"[jiayan] full details attached: updated={n_ok} exact={n_exact} none={n_none}"
+          f" mapping={len(mapping)} details={len(details)} in {time.time()-t0:.2f}s", flush=True)
+    return n_ok
+
+
 def init_db():
     first = not os.path.exists(DB_PATH)
     conn = connect()
@@ -486,7 +571,11 @@ def init_db():
         n = import_corpus(conn, CORPUS_PATH)
         conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('corpus_imported',?)", (str(n),))
         print(f"[jiayan] imported {n} xiachufang recipes in {time.time()-t0:.2f}s", flush=True)
-    if os.path.exists(ENRICHED_PATH):
+    full_available = bool(FULL_MAP_PATH and FULL_DETAILS_PATH and
+                          os.path.exists(FULL_MAP_PATH) and os.path.exists(FULL_DETAILS_PATH))
+    if full_available:
+        import_full_details(conn, FULL_MAP_PATH, FULL_DETAILS_PATH)
+    elif os.path.exists(ENRICHED_PATH):
         t0 = time.time()
         ne = import_enriched(conn, ENRICHED_PATH)
         if ne:
@@ -512,7 +601,8 @@ def _detail_public(detail_json: str | None) -> dict | None:
     except Exception:
         return None
     return {
-        "xcf_id": d.get("id"), "rating": d.get("score") or "",
+        "xcf_id": d.get("id"), "source_name": d.get("name") or "", "match": d.get("_match") or "",
+        "rating": d.get("score") or "",
         "stats": d.get("stats") or {}, "difficulty": d.get("difficulty") or "",
         "duration": d.get("duration") or "", "published_at": d.get("published_at") or "",
         "categories": d.get("categories") or [], "labels": d.get("labels") or [],
@@ -555,17 +645,22 @@ _enriched_cache = None
 _enriched_lock = threading.Lock()
 
 
-def _enriched_rows(conn: sqlite3.Connection) -> list[dict]:
-    """带图文详情的菜谱（约 700 条）常驻内存，避免每次搜索二次全表扫描。"""
+def _all_rows(conn: sqlite3.Connection) -> list[dict]:
+    """全部菜谱（约 2.3 万条）常驻内存，搜索直接在内存里做，避免 SQL LIKE 全表扫。"""
     global _enriched_cache
     if _enriched_cache is None:
         with _enriched_lock:
             if _enriched_cache is None:
                 rows = conn.execute(
                     "SELECT id, source, name, dish, author, search_blob, image, detail_json"
-                    " FROM recipes WHERE detail_json IS NOT NULL").fetchall()
+                    " FROM recipes").fetchall()
                 _enriched_cache = [dict(r) for r in rows]
     return _enriched_cache
+
+
+def _invalidate_cache():
+    global _enriched_cache
+    _enriched_cache = None
 
 
 def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
@@ -610,25 +705,14 @@ def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[di
         return items
 
     tokens = [t.lower() for t in q.split() if t.strip()][:5]
-    where = " AND ".join(["search_blob LIKE ?"] * len(tokens))
-    params = ["%" + t + "%" for t in tokens]
-    order = " + ".join(["(name LIKE ?)"] * len(tokens)) + " + (dish LIKE ?)"
-    order_params = ["%" + t + "%" for t in tokens] + ["%" + tokens[0] + "%"]
-    enr = [r for r in _enriched_rows(conn)
-           if all(t in (r["search_blob"] or "") for t in tokens)][:150]
-    general = (f"SELECT {cols} FROM recipes WHERE {where}"
-               f" ORDER BY {order} DESC, length(name) ASC, id ASC LIMIT 400")
-    rows, seen = [], set()
-    for r in enr + [dict(x) for x in conn.execute(general, params + order_params).fetchall()]:
-        if r["id"] not in seen:
-            seen.add(r["id"])
-            rows.append(r)
     scored = []
     qlow = q.lower()
-    for r in rows:
+    for r in _all_rows(conn):
+        blob = r["search_blob"] or ""
+        if not all(t in blob for t in tokens):
+            continue
         name = (r["name"] or "").lower()
         dish = (r["dish"] or "").lower()
-        blob = r["search_blob"]
         score = 0
         for t in tokens:
             if t in name:
@@ -651,22 +735,42 @@ def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[di
     top = scored[:limit]
     if not top:
         return []
-    by_id = {r["id"]: (score, r) for score, r in top}
-    placeholders = ",".join("?" * len(by_id))
+    placeholders = ",".join("?" * len(top))
     full = conn.execute(
-        f"SELECT id, ingredients, steps, image, detail_json FROM recipes WHERE id IN ({placeholders})",
-        list(by_id)).fetchall()
+        f"SELECT id, ingredients, steps FROM recipes WHERE id IN ({placeholders})",
+        [r["id"] for _, r in top]).fetchall()
     detail = {r["id"]: r for r in full}
     out = []
     for score, r in top:
-        d = detail[r["id"]]
+        d = detail.get(r["id"])
+        if d is None:
+            continue
         ings = json.loads(d["ingredients"])
-        meta = _search_meta(d)
         out.append({"id": r["id"], "source": r["source"], "name": r["name"],
                     "dish": r["dish"], "author": r["author"],
                     "ingredients_preview": ings[:5], "steps_count": len(json.loads(d["steps"])),
-                    "score": round(score, 1), **meta})
+                    "score": round(score, 1), "image": r["image"] or "",
+                    "rating": _rating(r["detail_json"]), "cooked": _cooked(r["detail_json"]),
+                    "enriched": bool(r["detail_json"])})
     return out
+
+
+def _rating(dj):
+    if not dj:
+        return ""
+    try:
+        return json.loads(dj).get("score") or ""
+    except Exception:
+        return ""
+
+
+def _cooked(dj):
+    if not dj:
+        return ""
+    try:
+        return (json.loads(dj).get("stats") or {}).get("cooked") or ""
+    except Exception:
+        return ""
 
 
 _ensure_lock = threading.Lock()
@@ -1021,6 +1125,7 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 payload = event_payload(conn, eid)
                 conn.close()
+                _invalidate_cache()
                 return self._json(200, {"recipe_id": rid, **payload})
 
             m = re.match(r"^/api/events/(\d+)/dishes$", path)

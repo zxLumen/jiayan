@@ -332,6 +332,9 @@ function renderDetailHtml(r){
     if(meta.length) html += `<div class="rec-meta">${meta.join(' · ')}</div>`;
   }
   if(r.description) html += `<div class="detail-desc">${esc(r.description)}</div>`;
+  if(d && d.source_name && d.source_name !== r.name){
+    html += `<div class="hint" style="margin:2px 0 6px">下厨房对应原谱：《${esc(d.source_name)}》${d.match==='top'?'（近似匹配）':''}</div>`;
+  }
   if(d && (d.author_avatar || r.author)){
     html += `<div class="author-line">${d.author_avatar?`<img src="${esc(d.author_avatar)}" alt="">`:''}<span>${esc(r.author||'')}</span>${d.labels&&d.labels.length?`<span class="badge">${esc(d.labels[0])}</span>`:''}</div>`;
   }

@@ -16,6 +16,8 @@ TMP = tempfile.mkdtemp(prefix="jiayan-test-")
 os.environ["JIAYAN_DB"] = os.path.join(TMP, "test.db")
 os.environ["JIAYAN_CORPUS"] = os.path.join(TMP, "none.jsonl.gz")
 os.environ["JIAYAN_ENRICHED"] = os.path.join(TMP, "none_enriched.jsonl.gz")
+os.environ["JIAYAN_FULL_MAP"] = os.path.join(TMP, "none_map.jsonl")
+os.environ["JIAYAN_FULL_DETAILS"] = os.path.join(TMP, "none_details.jsonl")
 os.environ["JIAYAN_PORT"] = "0"
 import server as J  # noqa: E402
 
