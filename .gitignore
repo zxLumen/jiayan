@@ -1,0 +1,6 @@
+jiayan.db
+jiayan.db-shm
+jiayan.db-wal
+*.bak-*
+__pycache__/
+.pytest_cache/

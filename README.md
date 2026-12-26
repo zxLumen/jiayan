@@ -1,0 +1,65 @@
+# 家宴 (jiayan) · 家庭聚会食谱应用
+
+一句话：**搜下厨房菜谱 → 全家提交拿手菜 → 自动汇总全员食材 → 一键生成可勾选的采购清单**。
+
+零第三方依赖：Python 3.12 标准库（`http.server` + `sqlite3`）+ 原生 JS 单文件前端。
+
+## 跑起来
+
+```bash
+cd /home/ubuntu/Projects/jiayan
+python3 server.py
+# 打开 http://127.0.0.1:8101   （默认只监听 127.0.0.1，端口 JIAYAN_PORT 可改）
+```
+
+首次启动会把 `data/xcf_recipes.jsonl.gz` 导入 `jiayan.db`（23,004 条，约 3.3s）。之后秒起。
+
+```bash
+python3 tests/test_app.py     # 13 个单测 + HTTP 全链路，约 0.5s
+python3 tests/smoke_real.py   # 真语料冒烟：搜索/加菜/提交/汇总/采购导出
+```
+
+## 四个功能（对应四个页签）
+
+| 页签 | 做什么 | 接口 |
+|---|---|---|
+| 找菜谱 | 检索下厨房菜谱（名称/食材/做法全文匹配 + 相关度排序），看完整食材与步骤，选份数加入家宴 | `GET /api/recipes/search?q=`、`GET /api/recipes/:id`、`POST /api/events/:id/dishes` |
+| 提交食谱 | 家人填自家拿手菜（菜名/份数/食材每行一条/做法可选），落库并加入当前家宴菜单；可调份数、移除 | `POST /api/recipes`、`POST /api/event_dishes/:id`、`DELETE /api/event_dishes/:id` |
+| 食材汇总 | 解析每道菜每份食材（中文数量/单位/适量），按份数放大后合并同类项：kg/g/斤/两 归一，ml/L 归一，计数单位同名合并，「适量」单独列；每项可追溯到哪道菜贡献了多少 | `GET /api/events/:id/ingredients` |
+| 采购清单 | 按超市分区（肉蛋/水产/蔬菜菌菇/水果/主食豆制品/调料干货/其他）分组，勾选已买（落库），进度条，复制/导出纯文本清单 | `GET /api/events/:id/shopping`、`POST .../shopping/toggle`、`POST .../shopping/reset`、`GET .../shopping/export` |
+
+聚会维度：`GET /api/state`、`POST /api/events` 支持多个聚会（如「周末家宴」「年夜饭」）切换，数据互不串。
+
+## 数据来源
+
+- 下厨房菜谱语料：[`xzm1999/XiaChuFang_Recipe_Corpus`](https://huggingface.co/datasets/xzm1999/XiaChuFang_Recipe_Corpus)（MIT，全量 1,520,327 条）。
+- 本地切了前 30MB（约 1.5%），清洗后 **23,004 条**、去重、含食材与步骤，平均 7.2 条食材 / 6.7 步，gzip 后 9.5MB：`data/xcf_recipes.jsonl.gz`。
+- **为什么不是实时抓下厨房**：从本机直连 `www.xiachufang.com` 的搜索/详情页一律 404 或 302 到 `/auth/humancheck_captcha/`（人机验证），不打算绕验证码，所以用公开语料离线建库。
+- 语料是静态快照，不含「点赞/收藏/发布时间」等元数据；想换更大切片改 `build` 步骤重导即可。
+
+## 食材解析规则（`server.py`）
+
+- 支持 `500克五花肉`、`1kg羊肉`、`1斤排骨`、`二两生姜`、`2个番茄`、`两片姜`、`半根黄瓜`、`1/2个洋葱`、`2-3个干辣椒`（区间取上限，采购宁多勿少）、`盐 适量`、`五花肉（切块）500克`（括号内容记为备注）。
+- 重量归一克（kg/千克/公斤/g/克/斤/两/磅/mg），体积归一毫升（L/升/ml/毫升），计数单位同名合并；`适量/少许/待定` 等归为「适量」，合并时保留来源明细。
+- 分节标题（`【烫种】`）自动跳过；数字开头但不是数量的菜名（`三文鱼`、`八角`）不会被误拆。
+- 份数支持 0.25–50（步进 0.5），乘到每一条数量上；「适量」不随份数变。
+
+## 设计取舍
+
+- **单文件服务 + SQLite**：一个进程、一个库（`jiayan.db`），不要构建步骤，不要 npm/pip。
+- **不做账号**：家庭内使用，右上角填名字存 localStorage 即可；要公开上线再接主站 SSO。
+- **采购只到清单**：不接生鲜电商下单（无 API/账号），产出是微信群可粘贴的纯文本清单。
+- **服务端校验所有写接口**：长度/范围/存在性检查，请求体上限 64KB，错误统一 JSON。
+
+## 目录
+
+```
+server.py               服务 + 解析/汇总/检索逻辑
+static/index.html       单页前端（四页签，无外链）
+data/xcf_recipes.jsonl.gz  下厨房语料切片（23,004 条）
+tests/test_app.py       13 个测试
+tests/smoke_real.py     真语料端到端冒烟
+deploy/jiayan.service   systemd 单元（未安装）
+deploy/jiayan.caddy     Caddy 站点块（未加载，对外发布需拍板）
+jiayan.db               运行时生成（已 gitignore）
+```

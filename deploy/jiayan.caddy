@@ -1,0 +1,21 @@
+# 家宴 → jiayan.zxlumen.cn
+# 注意：这是「对外发布」动作，先拍板再执行；本文件目前未加载到 Caddy。
+
+jiayan.zxlumen.cn {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8101 {
+		header_up X-Real-IP {remote_host}
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		-Server
+	}
+	log {
+		output file /var/log/caddy/jiayan.log {
+			roll_size 10MiB
+			roll_keep 3
+		}
+	}
+}

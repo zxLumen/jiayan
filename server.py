@@ -1,0 +1,966 @@
+#!/usr/bin/env python3
+"""家宴 (jiayan) — 家庭聚会食谱应用
+
+四个闭环：检索下厨房食谱 -> 提交食谱 -> 汇总全员食材 -> 采购清单。
+零第三方依赖：Python 3.12 标准库 + SQLite；前端是 static/index.html 单文件。
+"""
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+from datetime import datetime, date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+VERSION = "0.1.0"
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.environ.get("JIAYAN_DB", os.path.join(ROOT, "jiayan.db"))
+CORPUS_PATH = os.environ.get(
+    "JIAYAN_CORPUS", os.path.join(ROOT, "data", "xcf_recipes.jsonl.gz")
+)
+STATIC_INDEX = os.path.join(ROOT, "static", "index.html")
+HOST = os.environ.get("JIAYAN_HOST", "127.0.0.1")
+PORT = int(os.environ.get("JIAYAN_PORT", "8101"))
+MAX_BODY = 64 * 1024
+MAX_LIMIT = 30
+
+# ---------------------------------------------------------------------------
+# 食材解析
+# ---------------------------------------------------------------------------
+MASS_UNITS = {"kg": 1000.0, "KG": 1000.0, "千克": 1000.0, "公斤": 1000.0,
+              "g": 1.0, "G": 1.0, "克": 1.0, "斤": 500.0, "两": 50.0, "磅": 453.6,
+              "mg": 0.001, "MG": 0.001, "毫克": 0.001}
+VOLUME_UNITS = {"l": 1000.0, "L": 1000.0, "升": 1000.0, "ml": 1.0, "ML": 1.0,
+                "毫升": 1.0, "分升": 100.0}
+COUNT_UNITS = [
+    "个", "只", "根", "片", "瓣", "块", "条", "颗", "粒", "把", "棵", "头", "枚",
+    "张", "朵", "段", "节", "盒", "袋", "瓶", "罐", "听", "包", "杯", "碗", "勺",
+    "汤匙", "茶匙", "匙", "滴", "团", "份", "支", "串", "管", "板", "排", "笼",
+    "打", "小把", "大把", "小勺", "大勺", "小碗", "小个", "大个", "小碗", "小撮",
+]
+ALL_UNITS = sorted(set(MASS_UNITS) | set(VOLUME_UNITS) | set(COUNT_UNITS),
+                   key=len, reverse=True)
+UNIT_PAT = "|".join(re.escape(u) for u in ALL_UNITS)
+
+CN_NUM_PAT = (
+    r"[一二三四五六七八九]百[零一二三四五六七八九十]*"
+    r"|[一二三四五六七八九]?十[一二三四五六七八九]?"
+    r"|[半几一二三四五六七八九两]"
+)
+NUM_PAT = (
+    r"\d+(?:\.\d+)?\s*[-~到至]\s*\d+(?:\.\d+)?"
+    r"|\d+/\d+"
+    r"|\d+(?:\.\d+)?"
+    r"|" + CN_NUM_PAT
+)
+LEAD_RE = re.compile(
+    r"^(?:约|大约|大概|差不多|需|需要)?\s*(" + NUM_PAT + r")\s*(" + UNIT_PAT + r")\s*(.*)$"
+)
+TAIL_RE = re.compile(
+    r"^(.*?)\s*(" + NUM_PAT + r")\s*(" + UNIT_PAT + r")$"
+)
+QUAL_RE = re.compile(r"(适量|少许|少量|若干|酌情|一点|随意|按需|看个人|按口味)")
+SECTION_RE = re.compile(r"^[【\[].*[】\]]$")
+PAREN_RE = re.compile(r"[（(]([^（）()]*)[）)]")
+CN_DIGIT = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+            "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def _cn_to_num(s: str) -> float | None:
+    if s in CN_DIGIT:
+        return float(CN_DIGIT[s])
+    if s == "半":
+        return 0.5
+    if s == "几":
+        return 3.0  # 模糊量：按 3 份估算
+    if "百" in s:
+        a, _, b = s.partition("百")
+        base = CN_DIGIT.get(a, 1) * 100
+        if not b:
+            return float(base)
+        return float(base) + (_cn_to_num(b.replace("零", "")) or 0)
+    if "十" in s:
+        a, _, b = s.partition("十")
+        tens = CN_DIGIT.get(a, 1) if a else 1
+        ones = CN_DIGIT.get(b, 0) if b else 0
+        if a and a not in CN_DIGIT:
+            return None
+        if b and b not in CN_DIGIT:
+            return None
+        return float(tens * 10 + ones)
+    return None
+
+
+def _num_value(tok: str) -> float | None:
+    tok = tok.strip()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)$", tok)
+    if m:
+        # 区间取上限：采购宁多勿少
+        return float(m.group(2))
+    m = re.match(r"^(\d+)/(\d+)$", tok)
+    if m and float(m.group(2)) != 0:
+        return float(m.group(1)) / float(m.group(2))
+    if re.match(r"^\d+(?:\.\d+)?$", tok):
+        return float(tok)
+    return _cn_to_num(tok)
+
+
+def _clean_name(s: str) -> str:
+    s = re.sub(r"\s+", "", s)
+    s = s.strip("，,。.;；:：、-—_ 　")
+    s = re.sub(r"^(的|新鲜|优质|上好|精选)", "", s)
+    s = s.strip("，,。.;；:：、 ")
+    return s
+
+
+def parse_ingredient(raw: str) -> dict | None:
+    """把一条自由文本食材解析为 {raw, name, basis, qty, unit, note}。
+
+    basis: 'mass' | 'vol' | 'u:<单位>' | 'qual'
+    返回 None 表示是分节标题（如「【烫种】」），不计入食材。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    lines = [x.strip() for x in raw.splitlines() if x.strip()]
+    if len(lines) > 1:
+        raw = " ".join(lines)
+    if SECTION_RE.match(raw):
+        return None
+    if len(raw) <= 8 and raw.rstrip(":：").endswith(("料", "汁", "部分", "组", "皮", "馅")) and raw.endswith(("：", ":")):
+        return None
+
+    note_parts = PAREN_RE.findall(raw)
+    body = PAREN_RE.sub(" ", raw)
+    body = body.replace("\u3000", " ").strip()
+    body = re.sub(r"\s+", " ", body)
+    note = "；".join(p.strip() for p in note_parts if p.strip())[:60]
+
+    # 1) 适量/少许 等模糊量
+    if QUAL_RE.search(body):
+        name = QUAL_RE.sub("", body)
+        name = _clean_name(name)
+        if not name:
+            name = _clean_name(PAREN_RE.sub("", raw))
+        if not name:
+            return None
+        return {"raw": raw, "name": name, "basis": "qual", "qty": None,
+                "unit": "", "note": note}
+
+    # 2) 前置数量：500克五花肉 / 2个番茄 / 两片姜
+    m = LEAD_RE.match(body)
+    if m:
+        num_tok, unit, rest = m.group(1), m.group(2), m.group(3)
+        qty = _num_value(num_tok)
+        name = _clean_name(rest)
+        if qty is not None and name:
+            return _mk_parsed(raw, name, qty, unit, note)
+        # 数字后无菜名（如「500克」）→ 回退为原名
+
+    # 3) 后置数量：五花肉 500克 / 盐 3克
+    m = TAIL_RE.match(body)
+    if m:
+        rest, num_tok, unit = m.group(1), m.group(2), m.group(3)
+        qty = _num_value(num_tok)
+        name = _clean_name(rest)
+        if qty is not None and name:
+            return _mk_parsed(raw, name, qty, unit, note)
+
+    # 4) 无数量：按需
+    name = _clean_name(body) or _clean_name(raw)
+    if not name:
+        return None
+    return {"raw": raw, "name": name, "basis": "qual", "qty": None,
+            "unit": "", "note": note}
+
+
+def _mk_parsed(raw: str, name: str, qty: float, unit: str, note: str) -> dict:
+    if unit in MASS_UNITS:
+        return {"raw": raw, "name": name, "basis": "mass",
+                "qty": qty * MASS_UNITS[unit], "unit": "g", "note": note}
+    if unit in VOLUME_UNITS:
+        return {"raw": raw, "name": name, "basis": "vol",
+                "qty": qty * VOLUME_UNITS[unit], "unit": "ml", "note": note}
+    return {"raw": raw, "name": name, "basis": "u:" + unit,
+            "qty": qty, "unit": unit, "note": note}
+
+
+# ---------------------------------------------------------------------------
+# 食材分类（最长关键词优先）
+# ---------------------------------------------------------------------------
+CATEGORY_ORDER = ["肉蛋", "水产", "蔬菜菌菇", "水果", "主食豆制品", "调料干货", "其他"]
+_CAT_WORDS: list[tuple[str, str]] = []
+
+
+def _add_cat(cat: str, words: str):
+    for w in words.split():
+        _CAT_WORDS.append((w, cat))
+
+
+_add_cat("调料干货", """
+生抽 老抽 酱油 蚝油 蒸鱼豉油 鱼露 醋 陈醋 香醋 米醋 白醋 盐 食盐 糖 白糖 冰糖 红糖
+绵白糖 蜂蜜 料酒 黄酒 米酒 白酒 啤酒 食用油 橄榄油 香油 芝麻油 花生油 菜籽油 玉米油
+花椒 麻椒 八角 桂皮 香叶 小茴香 孜然 丁香 草果 胡椒 胡椒粉 白胡椒粉 黑胡椒 辣椒粉
+辣椒面 豆瓣酱 郫县豆瓣 甜面酱 黄豆酱 番茄酱 番茄沙司 沙茶酱 芝麻酱 花生酱 辣酱
+辣椒酱 剁椒 豆豉 腐乳 味精 鸡精 鸡粉 淀粉 生粉 玉米淀粉 土豆淀粉 红薯淀粉 小苏打
+泡打粉 酵母 食用碱 碱面 咖喱 咖喱块 五香粉 十三香 椒盐 白芝麻 黑芝麻 熟芝麻 芥末
+陈皮 白芷 枸杞 红枣 桂圆 莲子 百合 花生 核桃 腰果 杏仁 松子 葡萄干 香草 迷迭香
+罗勒 百里香 泡椒 豆蔻 良姜 山奈 草寇 栀子 红糖 麦芽糖 糖浆 炼乳 腐乳汁 卤料 卤水
+火锅底料 老干妈 甜面酱 柱侯酱 海鲜酱 排骨酱 叉烧酱
+""")
+_add_cat("水产", """
+鲈鱼 鲫鱼 草鱼 鲤鱼 带鱼 黄花鱼 三文鱼 鳕鱼 龙利鱼 巴沙鱼 鲳鱼 鲅鱼 多宝鱼 鲢鱼
+鱼 虾 虾仁 虾皮 虾米 海米 蟹 蛤 花蛤 蛏 蚝 牡蛎 扇贝 鱿鱼 墨鱼 章鱼 海参 鲍鱼
+海带 紫菜 裙带菜 螺 泥鳅 黄鳝 鱼丸 虾滑 鱼豆腐 鱼头 鱼腩 鱼片 小龙虾 田螺 淡菜
+""")
+_add_cat("水果", """
+水果 苹果 香蕉 橙 橘子 柠檬 梨 桃 葡萄 草莓 蓝莓 芒果 菠萝 西瓜 哈密瓜 猕猴桃
+火龙果 牛油果 枣 圣女果 樱桃 荔枝 龙眼 柚子 石榴 山楂 枇杷 杨梅 柿子 无花果 椰子
+百香果 木瓜 桑葚 蔓越莓 提子 车厘子 金桔 砂糖橘
+""")
+_add_cat("蔬菜菌菇", """
+西红柿 番茄 胡萝卜 白萝卜 青萝卜 土豆 马铃薯 洋葱 大葱 小葱 香葱 葱 姜 蒜 蒜苗
+蒜苔 韭菜 韭黄 茄子 青椒 尖椒 彩椒 甜椒 辣椒 杭椒 线椒 小米椒 黄瓜 冬瓜 南瓜 丝瓜
+苦瓜 西葫芦 佛手瓜 白菜 娃娃菜 包菜 卷心菜 生菜 油麦菜 菠菜 油菜 青菜 小白菜 空心菜
+苋菜 茼蒿 芹菜 西芹 香菜 西兰花 菜花 花菜 芦笋 莴笋 笋 藕 莲藕 山药 芋头 红薯 紫薯
+豆芽 豌豆 四季豆 豆角 豇豆 毛豆 荷兰豆 扁豆 秋葵 蘑菇 香菇 金针菇 杏鲍菇 平菇 口蘑
+木耳 银耳 玉米 马蹄 荸荠 菱角 折耳根 鱼腥草 香椿 荠菜 萝卜 菜心 芥蓝 芥菜 土豆
+豌豆尖 芽菜 冬笋 春笋 腐乳叶 紫甘蓝 苤蓝 莴苣 蒜黄 大白菜 圆白菜 白菜心 萝卜干
+""")
+_add_cat("肉蛋", """
+五花肉 猪蹄 猪排 排骨 里脊 猪肝 猪肚 猪血 猪肉 肉末 肉馅 培根 火腿 腊肉 香肠
+午餐肉 牛肉 牛腩 牛排 牛腱 牛筋 牛肚 牛百叶 羊肉 羊排 羊腿 鸡肉 鸡翅 鸡腿 鸡胸
+鸡爪 鸡胗 鸡骨架 鸡全腿 鸭肉 鸭腿 鸭翅 鸭脖 鹅 兔 肉 蛋 鹌鹑蛋 皮蛋 咸鸭蛋 蛋黄
+蛋白 鸡蛋 鸭蛋 鸡 鸭 猪 牛 羊 火腿肠 腊肠 肉丸 肉松 肉片 肉丝 肉块 肉丁 梅肉
+猪颈肉 梅花肉 二刀肉 前腿肉 后腿肉 猪里脊 牛里脊 肥牛 羊肉卷 牛肉卷 脆骨
+""")
+_add_cat("主食豆制品", """
+米饭 大米 糯米 小米 黑米 糙米 面粉 高筋面粉 低筋面粉 中筋面粉 面条 挂面 意面 粉丝
+粉条 米粉 河粉 年糕 馒头 花卷 包子 饺子皮 馄饨皮 春卷皮 面包 吐司 燕麦 藜麦 红豆
+绿豆 黑豆 黄豆 豆腐 嫩豆腐 老豆腐 内酯豆腐 豆干 香干 豆皮 千张 豆泡 油豆腐 腐竹
+豆浆 淀粉 饺子 馄饨 汤圆 元宵 粽子 河粉 乌冬面 荞麦面 全麦面包 吐司片 豆腐脑
+""")
+_CAT_WORDS.sort(key=lambda kv: len(kv[0]), reverse=True)
+
+
+def classify(name: str) -> str:
+    for w, cat in _CAT_WORDS:
+        if w in name:
+            return cat
+    return "其他"
+
+
+# ---------------------------------------------------------------------------
+# 汇总
+# ---------------------------------------------------------------------------
+def _fmt_qty(basis: str, qty: float, unit: str) -> str:
+    if basis == "qual":
+        return "适量"
+    if basis == "mass":
+        if qty >= 1000:
+            return f"{round(qty / 1000, 3):g} kg"
+        return f"{round(qty, 1):g} g"
+    if basis == "vol":
+        if qty >= 1000:
+            return f"{round(qty / 1000, 3):g} L"
+        return f"{round(qty, 1):g} ml"
+    return f"{round(qty, 2):g} {unit}"
+
+
+def aggregate_dishes(dishes: list[dict]) -> dict:
+    """dishes: [{recipe_id, dish_id, name, servings, added_by, ingredients:[...]}]"""
+    items: dict[str, dict] = {}
+    raw_lines = 0
+    for d in dishes:
+        servings = float(d.get("servings") or 1)
+        if servings <= 0:
+            servings = 1
+        for line in d.get("ingredients", []):
+            p = parse_ingredient(line)
+            if p is None:
+                continue
+            raw_lines += 1
+            basis = p["basis"]
+            qty = None if p["qty"] is None else p["qty"] * servings
+            key = f"{p['name']}|{basis}"
+            it = items.get(key)
+            if it is None:
+                it = items[key] = {
+                    "key": key, "name": p["name"], "basis": basis,
+                    "category": classify(p["name"]), "qty": 0.0 if qty is not None else None,
+                    "quantified": qty is not None,
+                    "breakdown": [],
+                }
+            if qty is not None:
+                it["qty"] = (it["qty"] or 0.0) + qty
+                it["quantified"] = True
+            contrib = _fmt_qty(basis, qty, p["unit"]) if qty is not None else "适量"
+            it["breakdown"].append({
+                "dish": d["name"], "raw": p["raw"], "servings": servings,
+                "contribution": contrib, "note": p.get("note") or "",
+            })
+    out = []
+    for it in items.values():
+        qty_text = _fmt_qty(it["basis"], it["qty"], it["basis"][2:] if it["basis"].startswith("u:") else "") \
+            if it["quantified"] else "适量"
+        it["qty_text"] = qty_text
+        it.pop("qty", None)
+        it.pop("quantified", None)
+        out.append(it)
+    out.sort(key=lambda x: (CATEGORY_ORDER.index(x["category"]), x["name"]))
+    return {"items": out, "stats": {"dishes": len(dishes), "raw_lines": raw_lines,
+                                    "items": len(out)}}
+
+
+# ---------------------------------------------------------------------------
+# 数据库
+# ---------------------------------------------------------------------------
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS recipes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source TEXT NOT NULL DEFAULT 'local',
+  name TEXT NOT NULL,
+  dish TEXT DEFAULT '',
+  description TEXT DEFAULT '',
+  author TEXT DEFAULT '',
+  ingredients TEXT NOT NULL,
+  steps TEXT NOT NULL,
+  search_blob TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recipes_source ON recipes(source);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  date TEXT DEFAULT '',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS event_dishes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  recipe_id INTEGER NOT NULL REFERENCES recipes(id),
+  servings REAL NOT NULL DEFAULT 1,
+  added_by TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  UNIQUE(event_id, recipe_id)
+);
+CREATE TABLE IF NOT EXISTS shopping_checks (
+  event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  item_key TEXT NOT NULL,
+  checked INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (event_id, item_key)
+);
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+"""
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def import_corpus(conn: sqlite3.Connection, path: str) -> int:
+    if not path or not os.path.exists(path):
+        return 0
+    n = 0
+    rows = []
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            name = str(r.get("name") or "").strip()
+            ings = r.get("ings") or []
+            steps = r.get("steps") or []
+            if not name or not ings or not steps:
+                continue
+            ings_j = json.dumps(ings, ensure_ascii=False)
+            steps_j = json.dumps(steps, ensure_ascii=False)
+            dish = str(r.get("dish") or "")
+            blob = (name + " " + dish + " " + " ".join(ings) + " " +
+                    " ".join(steps)).lower()[:4000]
+            rows.append((name, dish, str(r.get("desc") or ""), str(r.get("author") or ""),
+                         ings_j, steps_j, blob, _now()))
+            n += 1
+            if len(rows) >= 500:
+                conn.executemany(
+                    "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,search_blob,created_at)"
+                    " VALUES('xcf',?,?,?,?,?,?,?,?)", rows)
+                rows.clear()
+    if rows:
+        conn.executemany(
+            "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,search_blob,created_at)"
+            " VALUES('xcf',?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    return n
+
+
+def init_db():
+    first = not os.path.exists(DB_PATH)
+    conn = connect()
+    conn.executescript(SCHEMA)
+    if first:
+        pass
+    cur = conn.execute("SELECT COUNT(*) c FROM recipes WHERE source='xcf'")
+    have = cur.fetchone()["c"]
+    if have == 0 and os.path.exists(CORPUS_PATH):
+        t0 = time.time()
+        n = import_corpus(conn, CORPUS_PATH)
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('corpus_imported',?)", (str(n),))
+        print(f"[jiayan] imported {n} xiachufang recipes in {time.time()-t0:.2f}s", flush=True)
+    conn.execute("SELECT COUNT(*) c FROM events")
+    if conn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 0:
+        conn.execute("INSERT INTO events(name,date,created_at) VALUES(?,?,?)",
+                     ("周末家宴", date.today().isoformat(), _now()))
+    conn.commit()
+    conn.close()
+
+
+SAMPLE_NAMES = ["红烧肉", "番茄炒蛋", "可乐鸡翅", "清蒸鲈鱼", "糖醋排骨", "麻婆豆腐",
+                "宫保鸡丁", "酸辣土豆丝", "蒜蓉西兰花", "紫菜蛋花汤", "红烧排骨", "地三鲜"]
+
+
+def _row_recipe_brief(r: sqlite3.Row) -> dict:
+    ings = json.loads(r["ingredients"])
+    steps = json.loads(r["steps"])
+    return {"id": r["id"], "source": r["source"], "name": r["name"], "dish": r["dish"],
+            "author": r["author"], "ingredients": ings, "steps": steps,
+            "description": r["description"]}
+
+
+def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
+    q = (q or "").strip()[:40]
+    limit = max(1, min(limit, MAX_LIMIT))
+    if not q:
+        out, seen = [], set()
+        for nm in SAMPLE_NAMES:
+            r = conn.execute(
+                "SELECT * FROM recipes WHERE name=? ORDER BY source='local' DESC, id ASC LIMIT 1",
+                (nm,)).fetchone()
+            if r and r["id"] not in seen:
+                seen.add(r["id"])
+                out.append(_row_recipe_brief(r))
+        if len(out) < 12:
+            for r in conn.execute(
+                    "SELECT * FROM recipes WHERE source='xcf' ORDER BY id ASC LIMIT 40").fetchall():
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    out.append(_row_recipe_brief(r))
+                if len(out) >= 12:
+                    break
+        return [{"id": x["id"], "source": x["source"], "name": x["name"], "dish": x["dish"],
+                 "author": x["author"], "ingredients_preview": x["ingredients"][:5],
+                 "steps_count": len(x["steps"])} for x in out[:12]]
+
+    tokens = [t.lower() for t in q.split() if t.strip()][:5]
+    where = " AND ".join(["search_blob LIKE ?"] * len(tokens))
+    params = ["%" + t + "%" for t in tokens]
+    order = " + ".join(["(name LIKE ?)"] * len(tokens)) + " + (dish LIKE ?)"
+    order_params = ["%" + t + "%" for t in tokens] + ["%" + tokens[0] + "%"]
+    rows = conn.execute(
+        f"SELECT id, source, name, dish, author, search_blob FROM recipes"
+        f" WHERE {where} ORDER BY {order} DESC, length(name) ASC, id ASC LIMIT 400",
+        params + order_params).fetchall()
+    scored = []
+    qlow = q.lower()
+    for r in rows:
+        name = (r["name"] or "").lower()
+        dish = (r["dish"] or "").lower()
+        blob = r["search_blob"]
+        score = 0
+        for t in tokens:
+            if t in name:
+                score += 60
+            if name == qlow:
+                score += 40
+            if name.startswith(qlow):
+                score += 12
+            if t in dish:
+                score += 25
+            if t in blob:
+                score += 4
+        if r["source"] == "local":
+            score += 6
+        score -= min(len(name), 30) * 0.2
+        scored.append((score, r))
+    scored.sort(key=lambda x: (-x[0], len(x[1]["name"]), x[1]["id"]))
+    top = scored[:limit]
+    if not top:
+        return []
+    by_id = {r["id"]: (score, r) for score, r in top}
+    placeholders = ",".join("?" * len(by_id))
+    full = conn.execute(
+        f"SELECT id, ingredients, steps FROM recipes WHERE id IN ({placeholders})",
+        list(by_id)).fetchall()
+    detail = {r["id"]: r for r in full}
+    out = []
+    for score, r in top:
+        d = detail[r["id"]]
+        ings = json.loads(d["ingredients"])
+        out.append({"id": r["id"], "source": r["source"], "name": r["name"],
+                    "dish": r["dish"], "author": r["author"],
+                    "ingredients_preview": ings[:5], "steps_count": len(json.loads(d["steps"])),
+                    "score": round(score, 1)})
+    return out
+
+
+_ensure_lock = threading.Lock()
+
+
+def ensure_db():
+    global _initialized
+    with _ensure_lock:
+        if not _initialized:
+            init_db()
+            _initialized = True
+
+
+_initialized = False
+
+
+# ---------------------------------------------------------------------------
+# 业务操作
+# ---------------------------------------------------------------------------
+def get_event_or_404(conn, event_id: int):
+    ev = conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+    return ev
+
+
+def list_dishes(conn, event_id: int) -> list[dict]:
+    rows = conn.execute(
+        "SELECT d.id dish_id, d.servings, d.added_by, d.created_at, r.id recipe_id, r.source,"
+        " r.name, r.dish, r.author, r.ingredients, r.steps"
+        " FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
+        " WHERE d.event_id=? ORDER BY d.id ASC", (event_id,)).fetchall()
+    out = []
+    for r in rows:
+        out.append({"dish_id": r["dish_id"], "recipe_id": r["recipe_id"],
+                    "source": r["source"], "name": r["name"], "dish": r["dish"],
+                    "author": r["author"], "servings": r["servings"],
+                    "added_by": r["added_by"], "created_at": r["created_at"],
+                    "ingredients": json.loads(r["ingredients"]),
+                    "steps": json.loads(r["steps"])})
+    return out
+
+
+def event_payload(conn, event_id: int) -> dict:
+    ev = get_event_or_404(conn, event_id)
+    dishes = list_dishes(conn, event_id)
+    events = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC")]
+    return {"event": dict(ev), "events": events, "dishes": dishes}
+
+
+def aggregate_event(conn, event_id: int, with_checks: bool = False) -> dict:
+    dishes = list_dishes(conn, event_id)
+    agg = aggregate_dishes(dishes)
+    if with_checks:
+        checks = {r["item_key"]: bool(r["checked"]) for r in conn.execute(
+            "SELECT item_key, checked FROM shopping_checks WHERE event_id=?", (event_id,))}
+        for it in agg["items"]:
+            it["checked"] = checks.get(it["key"], False)
+        agg["stats"]["checked"] = sum(1 for it in agg["items"] if it["checked"])
+    return agg
+
+
+def export_shopping_text(conn, event_id: int) -> tuple[str, dict]:
+    ev = get_event_or_404(conn, event_id)
+    agg = aggregate_event(conn, event_id, with_checks=True)
+    lines = [f"家宴采购清单 · {ev['name']}（{ev['date'] or '未定日期'}）",
+             f"已买 {agg['stats']['checked']}/{agg['stats']['items']} 项 · "
+             f"{agg['stats']['dishes']} 道菜", ""]
+    cur_cat = None
+    for it in agg["items"]:
+        if it["category"] != cur_cat:
+            cur_cat = it["category"]
+            lines.append(f"【{cur_cat}】")
+        mark = "☑" if it["checked"] else "☐"
+        src = " + ".join(f"{b['dish']} {b['contribution']}" for b in it["breakdown"])
+        lines.append(f"{mark} {it['name']} {it['qty_text']}  ← {src}")
+    return "\n".join(lines) + "\n", agg
+
+
+# ---------------------------------------------------------------------------
+# HTTP
+# ---------------------------------------------------------------------------
+def _int(s):
+    try:
+        return int(s)
+    except Exception:
+        return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Jiayan/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write("[%s] %s\n" % (datetime.now().strftime("%H:%M:%S"), fmt % args))
+        sys.stdout.flush()
+
+    # -- helpers
+    def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, status: int, obj):
+        self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
+    def _err(self, status: int, msg: str):
+        self._json(status, {"error": msg})
+
+    def _body_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        if n <= 0:
+            return {}
+        if n > MAX_BODY:
+            raise ValueError("请求体过大")
+        raw = self.rfile.read(n)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            raise ValueError("JSON 不合法")
+        if not isinstance(data, dict):
+            raise ValueError("JSON 必须是对象")
+        return data
+
+    def _clean_str(self, v, maxlen: int, default: str = "") -> str:
+        if v is None:
+            return default
+        s = str(v).strip()
+        return s[:maxlen]
+
+    def _clean_list(self, v, max_items: int, max_len: int) -> list[str]:
+        if not isinstance(v, list):
+            return []
+        out = []
+        for x in v[:max_items]:
+            s = str(x).strip()[:max_len]
+            if s:
+                out.append(s)
+        return out
+
+    # -- routing
+    def do_GET(self):
+        self._route("GET")
+
+    def do_HEAD(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def do_DELETE(self):
+        self._route("DELETE")
+
+    def _route(self, method: str):
+        try:
+            ensure_db()
+            u = urlparse(self.path)
+            path = unquote(u.path)
+            qs = parse_qs(u.query)
+            if method == "GET" and path in ("/", "/index.html"):
+                with open(STATIC_INDEX, "rb") as f:
+                    html = f.read()
+                return self._send(200, html, "text/html; charset=utf-8", {
+                    "Content-Security-Policy":
+                        "default-src 'self'; img-src 'self' data:; "
+                        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                        "base-uri 'none'; frame-ancestors 'self'",
+                })
+            if method == "GET" and path == "/favicon.ico":
+                return self._send(204, b"", "image/x-icon")
+            if method == "GET" and path == "/healthz":
+                conn = connect()
+                n = conn.execute("SELECT COUNT(*) c FROM recipes").fetchone()["c"]
+                nx = conn.execute("SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
+                conn.close()
+                return self._json(200, {"ok": True, "version": VERSION, "recipes": n,
+                                        "xcf_recipes": nx})
+            if method == "GET" and path == "/api/state":
+                conn = connect()
+                eid = _int((qs.get("event_id") or [None])[0])
+                if eid is None or not get_event_or_404(conn, eid):
+                    row = conn.execute("SELECT id FROM events ORDER BY id DESC LIMIT 1").fetchone()
+                    eid = row["id"] if row else None
+                payload = event_payload(conn, eid)
+                payload["version"] = VERSION
+                payload["corpus_count"] = conn.execute(
+                    "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
+                conn.close()
+                return self._json(200, payload)
+            if method == "GET" and path == "/api/recipes/search":
+                q = (qs.get("q") or [""])[0]
+                limit = _int((qs.get("limit") or [20])[0]) or 20
+                conn = connect()
+                res = search_recipes(conn, q, limit)
+                conn.close()
+                return self._json(200, {"q": q, "count": len(res), "results": res})
+
+            m = re.match(r"^/api/recipes/(\d+)$", path)
+            if method == "GET" and m:
+                conn = connect()
+                r = conn.execute("SELECT * FROM recipes WHERE id=?", (int(m.group(1)),)).fetchone()
+                if not r:
+                    conn.close()
+                    return self._err(404, "食谱不存在")
+                out = _row_recipe_brief(r)
+                eid = _int((qs.get("event_id") or [None])[0])
+                out["in_event"] = bool(eid and conn.execute(
+                    "SELECT 1 FROM event_dishes WHERE event_id=? AND recipe_id=?",
+                    (eid, r["id"])).fetchone())
+                conn.close()
+                return self._json(200, out)
+
+            if method == "GET" and path == "/api/recipes/recent":
+                conn = connect()
+                rows = conn.execute(
+                    "SELECT * FROM recipes WHERE source='local' ORDER BY id DESC LIMIT 20").fetchall()
+                conn.close()
+                return self._json(200, {"results": [_row_recipe_brief(r) for r in rows]})
+
+            m = re.match(r"^/api/events/(\d+)/ingredients$", path)
+            if method == "GET" and m:
+                conn = connect()
+                eid = int(m.group(1))
+                if not get_event_or_404(conn, eid):
+                    conn.close()
+                    return self._err(404, "聚会不存在")
+                agg = aggregate_event(conn, eid, with_checks=False)
+                conn.close()
+                return self._json(200, agg)
+
+            m = re.match(r"^/api/events/(\d+)/shopping$", path)
+            if method == "GET" and m:
+                conn = connect()
+                eid = int(m.group(1))
+                if not get_event_or_404(conn, eid):
+                    conn.close()
+                    return self._err(404, "聚会不存在")
+                agg = aggregate_event(conn, eid, with_checks=True)
+                conn.close()
+                return self._json(200, agg)
+
+            m = re.match(r"^/api/events/(\d+)/shopping/export$", path)
+            if method == "GET" and m:
+                conn = connect()
+                eid = int(m.group(1))
+                if not get_event_or_404(conn, eid):
+                    conn.close()
+                    return self._err(404, "聚会不存在")
+                text, _ = export_shopping_text(conn, eid)
+                conn.close()
+                return self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
+
+            if method == "POST" and path == "/api/events":
+                data = self._body_json()
+                name = self._clean_str(data.get("name"), 30)
+                dt = self._clean_str(data.get("date"), 10)
+                if not name:
+                    return self._err(400, "聚会名称不能为空")
+                if dt and not re.match(r"^\d{4}-\d{2}-\d{2}$", dt):
+                    return self._err(400, "日期格式应为 YYYY-MM-DD")
+                conn = connect()
+                cur = conn.execute("INSERT INTO events(name,date,created_at) VALUES(?,?,?)",
+                                   (name, dt, _now()))
+                conn.commit()
+                eid = cur.lastrowid
+                payload = event_payload(conn, eid)
+                conn.close()
+                return self._json(200, payload)
+
+            if method == "POST" and path == "/api/recipes":
+                data = self._body_json()
+                name = self._clean_str(data.get("name"), 40)
+                author = self._clean_str(data.get("author"), 20, "家人") or "家人"
+                ings = self._clean_list(data.get("ingredients"), 30, 60)
+                steps = self._clean_list(data.get("steps"), 40, 200)
+                eid = _int(data.get("event_id"))
+                try:
+                    servings = float(data.get("servings") or 1)
+                except Exception:
+                    servings = 1
+                if not name:
+                    return self._err(400, "菜名不能为空")
+                if not ings:
+                    return self._err(400, "至少填 1 条食材（每行一条，如：500克五花肉）")
+                if not (0.25 <= servings <= 50):
+                    return self._err(400, "份数需在 0.25–50 之间")
+                conn = connect()
+                if eid is None or not get_event_or_404(conn, eid):
+                    row = conn.execute("SELECT id FROM events ORDER BY id DESC LIMIT 1").fetchone()
+                    eid = row["id"] if row else None
+                    if eid is None:
+                        conn.close()
+                        return self._err(400, "请先创建聚会")
+                blob = " ".join([name, author, " ".join(ings), " ".join(steps)]).lower()[:4000]
+                cur = conn.execute(
+                    "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,search_blob,created_at)"
+                    " VALUES('local',?,?,?,?,?,?,?,?)",
+                    (name, "", self._clean_str(data.get("description"), 200), author,
+                     json.dumps(ings, ensure_ascii=False),
+                     json.dumps(steps, ensure_ascii=False), blob, _now()))
+                rid = cur.lastrowid
+                conn.execute(
+                    "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
+                    " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+                    " servings=excluded.servings, added_by=excluded.added_by",
+                    (eid, rid, servings, self._clean_str(data.get("added_by"), 20, author) or author, _now()))
+                conn.commit()
+                payload = event_payload(conn, eid)
+                conn.close()
+                return self._json(200, {"recipe_id": rid, **payload})
+
+            m = re.match(r"^/api/events/(\d+)/dishes$", path)
+            if method == "POST" and m:
+                eid = int(m.group(1))
+                data = self._body_json()
+                rid = _int(data.get("recipe_id"))
+                try:
+                    servings = float(data.get("servings") or 1)
+                except Exception:
+                    servings = 1
+                if not (0.25 <= servings <= 50):
+                    return self._err(400, "份数需在 0.25–50 之间")
+                added_by = self._clean_str(data.get("added_by"), 20, "家人") or "家人"
+                conn = connect()
+                if not get_event_or_404(conn, eid):
+                    conn.close()
+                    return self._err(404, "聚会不存在")
+                if not rid or not conn.execute("SELECT 1 FROM recipes WHERE id=?", (rid,)).fetchone():
+                    conn.close()
+                    return self._err(404, "食谱不存在")
+                conn.execute(
+                    "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
+                    " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+                    " servings=excluded.servings, added_by=excluded.added_by",
+                    (eid, rid, servings, added_by, _now()))
+                conn.commit()
+                payload = event_payload(conn, eid)
+                conn.close()
+                return self._json(200, payload)
+
+            m = re.match(r"^/api/event_dishes/(\d+)$", path)
+            if m:
+                did = int(m.group(1))
+                conn = connect()
+                row = conn.execute("SELECT * FROM event_dishes WHERE id=?", (did,)).fetchone()
+                if not row:
+                    conn.close()
+                    return self._err(404, "菜品不存在")
+                if method == "DELETE":
+                    conn.execute("DELETE FROM event_dishes WHERE id=?", (did,))
+                    conn.commit()
+                    payload = event_payload(conn, row["event_id"])
+                    conn.close()
+                    return self._json(200, payload)
+                if method == "POST":
+                    data = self._body_json()
+                    try:
+                        servings = float(data.get("servings"))
+                    except Exception:
+                        conn.close()
+                        return self._err(400, "份数不合法")
+                    if not (0.25 <= servings <= 50):
+                        conn.close()
+                        return self._err(400, "份数需在 0.25–50 之间")
+                    conn.execute("UPDATE event_dishes SET servings=? WHERE id=?", (servings, did))
+                    conn.commit()
+                    payload = event_payload(conn, row["event_id"])
+                    conn.close()
+                    return self._json(200, payload)
+
+            m = re.match(r"^/api/events/(\d+)/shopping/toggle$", path)
+            if method == "POST" and m:
+                eid = int(m.group(1))
+                data = self._body_json()
+                key = self._clean_str(data.get("key"), 120)
+                checked = bool(data.get("checked"))
+                if not key:
+                    return self._err(400, "缺少 item key")
+                conn = connect()
+                if not get_event_or_404(conn, eid):
+                    conn.close()
+                    return self._err(404, "聚会不存在")
+                if checked:
+                    conn.execute(
+                        "INSERT INTO shopping_checks(event_id,item_key,checked,updated_at) VALUES(?,?,1,?)"
+                        " ON CONFLICT(event_id,item_key) DO UPDATE SET checked=1, updated_at=excluded.updated_at",
+                        (eid, key, _now()))
+                else:
+                    conn.execute("DELETE FROM shopping_checks WHERE event_id=? AND item_key=?", (eid, key))
+                conn.commit()
+                agg = aggregate_event(conn, eid, with_checks=True)
+                conn.close()
+                return self._json(200, agg)
+
+            m = re.match(r"^/api/events/(\d+)/shopping/reset$", path)
+            if method == "POST" and m:
+                eid = int(m.group(1))
+                conn = connect()
+                if not get_event_or_404(conn, eid):
+                    conn.close()
+                    return self._err(404, "聚会不存在")
+                conn.execute("DELETE FROM shopping_checks WHERE event_id=?", (eid,))
+                conn.commit()
+                agg = aggregate_event(conn, eid, with_checks=True)
+                conn.close()
+                return self._json(200, agg)
+
+            return self._err(404, "接口不存在")
+        except ValueError as e:
+            self._err(400, str(e))
+        except BrokenPipeError:
+            pass
+        except Exception as e:  # pragma: no cover
+            sys.stderr.write(f"[jiayan] error {method} {self.path}: {e!r}\n")
+            try:
+                self._err(500, "服务器内部错误")
+            except Exception:
+                pass
+
+
+def main():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    ensure_db()
+    httpd = ThreadingHTTPServer((HOST, PORT), Handler)
+    httpd.daemon_threads = True
+    print(f"[jiayan] listening http://{HOST}:{PORT} db={DB_PATH} version={VERSION}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
