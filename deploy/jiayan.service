@@ -8,8 +8,8 @@ Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/Projects/jiayan
 Environment=JIAYAN_DB=/home/ubuntu/Projects/jiayan/jiayan.db
+Environment=JIAYAN_HOST=0.0.0.0
 Environment=JIAYAN_PORT=8101
-Environment=JIAYAN_HOST=127.0.0.1
 ExecStart=/usr/bin/python3 /home/ubuntu/Projects/jiayan/server.py
 Restart=on-failure
 RestartSec=3
@@ -20,4 +20,4 @@ ReadWritePaths=/home/ubuntu/Projects/jiayan
 ProtectHome=read-only
 
 [Install]
-WantedBy=default.target
+WantedBy=multi-user.target

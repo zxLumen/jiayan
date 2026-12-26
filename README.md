@@ -4,6 +4,8 @@
 
 零第三方依赖：Python 3.12 标准库（`http.server` + `sqlite3`）+ 原生 JS 单文件前端。
 
+**线上：https://jiayan.zxlumen.cn**（2026-12-27 发布：宿主机 systemd `jiayan.service` 监听 0.0.0.0:8101，Caddy 站点块 `docker/caddy/sites/jiayan.caddy` 反代 `host.docker.internal:8101`，ufw 仅放行 172.16.0.0/12；回滚见文末）。
+
 ## 跑起来
 
 ```bash
@@ -63,3 +65,10 @@ deploy/jiayan.service   systemd 单元（未安装）
 deploy/jiayan.caddy     Caddy 站点块（未加载，对外发布需拍板）
 jiayan.db               运行时生成（已 gitignore）
 ```
+
+## 发布 / 回滚（2026-12-27 已执行）
+
+- 服务：`/etc/systemd/system/jiayan.service`（来自 `deploy/jiayan.service`），`systemctl status jiayan`；日志 `journalctl -u jiayan -n 50`。
+- 入口：`/home/ubuntu/zxLumen-Blog/docker/caddy/sites/jiayan.caddy`（live 仓库 commit `deee2ce`），`docker exec docker-caddy-1 caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile` 后 `caddy reload`。
+- 防火墙：`ufw allow from 172.16.0.0/12 to any port 8101 proto tcp`（与 douying 8099 同款）。
+- 回滚：删 `docker/caddy/sites/jiayan.caddy` → `caddy validate && caddy reload`；`sudo systemctl disable --now jiayan`；`sudo ufw delete allow from 172.16.0.0/12 to any port 8101 proto tcp`。（DNS 记录 jiayan → 103.205.240.62 可留）
