@@ -85,6 +85,27 @@ textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 
 .panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin:8px 0}
 .panel .row{display:flex;gap:8px;flex-wrap:wrap}
 .panel .row input{flex:1;min-width:110px}
+.rec-top{display:flex;gap:10px;align-items:flex-start}
+.thumb{width:96px;height:72px;object-fit:cover;border-radius:9px;flex:none;background:#f1ece4}
+.rec-info{flex:1;min-width:0}
+.rec-meta{color:var(--muted);font-size:12px;margin-top:2px}
+.star{color:#d98a1f;font-weight:700}
+.detail-cover{width:100%;max-height:300px;object-fit:cover;border-radius:10px;display:block;margin:6px 0 8px;background:#f1ece4}
+.detail-desc{font-size:14px;color:#4a4038;margin:6px 0 8px;white-space:pre-wrap}
+.ing-table{width:100%;border-collapse:collapse;margin:4px 0 10px}
+.ing-table td{padding:4px 0;border-bottom:1px dashed var(--line);font-size:14px}
+.ing-table td.amt{text-align:right;color:var(--accent);white-space:nowrap;padding-left:10px}
+.step-item{margin:8px 0}
+.step-img{width:100%;max-width:300px;border-radius:9px;display:block;margin-top:6px;background:#f1ece4}
+.tips-box{background:#faf4ea;border-left:3px solid var(--accent);border-radius:6px;padding:8px 10px;font-size:13px;color:#5b5149;white-space:pre-wrap;margin:6px 0 10px}
+.tagline{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.author-line{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin:4px 0}
+.author-line img{width:22px;height:22px;border-radius:50%;object-fit:cover}
+.src-link{font-size:12px;color:var(--accent);text-decoration:none}
+.edit-box{margin-top:10px;border-top:1px dashed var(--line);padding-top:10px}
+.edit-box label{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px;font-weight:600}
+.edit-box input,.edit-box textarea{width:100%;border:1px solid var(--line);border-radius:8px;padding:7px 9px;font-size:14px;background:#fff}
+.edit-box textarea{min-height:70px;resize:vertical}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);background:#2a2320;color:#fff;padding:9px 16px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:.2s;max-width:90vw;z-index:99}
 #toast.show{opacity:.94;transform:translateX(-50%) translateY(0)}
 footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
@@ -266,23 +287,69 @@ function renderResults(){
   if(!list.length){ $('#results').innerHTML = '<div class="empty">没搜到，换个关键词试试（如：红烧肉、土豆、鸡蛋）</div>'; return; }
   $('#results').innerHTML = list.map(r=>{
     const added = inEvent(r.id);
+    const meta = [];
+    if(r.rating) meta.push(`<span class="star">★ ${esc(r.rating)}</span>`);
+    if(r.cooked) meta.push(`${esc(r.cooked)} 人做过`);
+    if(r.author) meta.push(esc(r.author));
+    if(r.dish) meta.push(esc(r.dish));
     return `<div class="card" data-rid="${r.id}">
-      <div class="rec-head">
-        <span class="rec-name">${esc(r.name)}</span>
-        <span class="badge ${r.source==='xcf'?'xcf':''}">${r.source==='xcf'?'下厨房':'家人投稿'}</span>
-        ${r.dish?`<span class="meta">${esc(r.dish)}</span>`:''}
-        ${r.author?`<span class="meta">· ${esc(r.author)}</span>`:''}
+      <div class="rec-top">
+        ${r.image?`<img class="thumb" src="${esc(r.image)}" loading="lazy" alt="${esc(r.name)}">`:''}
+        <div class="rec-info">
+          <div class="rec-head">
+            <span class="rec-name">${esc(r.name)}</span>
+            <span class="badge ${r.source==='xcf'?'xcf':''}">${r.source==='xcf'?'下厨房':'家人投稿'}</span>
+          </div>
+          ${meta.length?`<div class="rec-meta">${meta.join(' · ')}</div>`:''}
+          <div class="ing-chips">${(r.ingredients_preview||[]).map(x=>`<span class="ing-chip">${esc(x)}</span>`).join('')}${r.steps_count?`<span class="ing-chip">…共 ${r.steps_count} 步</span>`:''}</div>
+        </div>
       </div>
-      <div class="ing-chips">${(r.ingredients_preview||[]).map(x=>`<span class="ing-chip">${esc(x)}</span>`).join('')}${r.steps_count?`<span class="ing-chip">…共 ${r.steps_count} 步</span>`:''}</div>
       <div class="detail" id="detail-${r.id}" style="display:none"></div>
       <div class="rec-foot">
         <button class="btn ghost toggle-detail" data-id="${r.id}">看做法</button>
+        <button class="btn ghost edit-add" data-id="${r.id}">✎ 编辑后加入</button>
         <span class="spacer"></span>
         <span class="serv">份数 <input type="number" class="serv-input" min="0.5" step="0.5" value="1" data-id="${r.id}"></span>
         <button class="btn primary add-btn" data-id="${r.id}" ${added?'disabled':''}>${added?'✓ 已在家宴':'加入家宴'}</button>
       </div>
+      <div class="edit-box" id="edit-${r.id}" style="display:none"></div>
     </div>`;
   }).join('');
+}
+function renderDetailHtml(r){
+  const d = r.detail || null;
+  let html = '';
+  if(r.image) html += `<img class="detail-cover" src="${esc(r.image)}" loading="lazy" alt="${esc(r.name)}">`;
+  if(d){
+    const meta = [];
+    if(d.rating) meta.push(`<span class="star">★ ${esc(d.rating)} 分</span>`);
+    if(d.stats && d.stats.cooked) meta.push(`${esc(d.stats.cooked)} 人做过`);
+    if(d.stats && d.stats.collects) meta.push(`${esc(d.stats.collects)} 收藏`);
+    if(d.stats && d.stats.pv) meta.push(`${esc(d.stats.pv)} 浏览`);
+    if(d.difficulty) meta.push(`难度：${esc(d.difficulty)}`);
+    if(d.duration) meta.push(`耗时：${esc(d.duration)}`);
+    if(d.published_at) meta.push(`${esc(d.published_at)} 发布`);
+    if(meta.length) html += `<div class="rec-meta">${meta.join(' · ')}</div>`;
+  }
+  if(r.description) html += `<div class="detail-desc">${esc(r.description)}</div>`;
+  if(d && (d.author_avatar || r.author)){
+    html += `<div class="author-line">${d.author_avatar?`<img src="${esc(d.author_avatar)}" alt="">`:''}<span>${esc(r.author||'')}</span>${d.labels&&d.labels.length?`<span class="badge">${esc(d.labels[0])}</span>`:''}</div>`;
+  }
+  html += `<h4>用料</h4>`;
+  if(d && d.ingredients_detail && d.ingredients_detail.length){
+    html += `<table class="ing-table">` + d.ingredients_detail.map(x=>`<tr><td>${esc(x.name)}</td><td class="amt">${esc(x.amount||'适量')}</td></tr>`).join('') + `</table>`;
+  } else {
+    html += `<ul>${r.ingredients.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`;
+  }
+  html += `<h4>做法</h4><ol>` + r.steps.map((s,i)=>{
+    const img = (d && d.step_images && d.step_images[i]) ? `<img class="step-img" src="${esc(d.step_images[i])}" loading="lazy" alt="步骤${i+1}">` : '';
+    return `<li class="step-item"><div class="st-text">${esc(s)}</div>${img}</li>`;
+  }).join('') + `</ol>`;
+  if(d && d.tips) html += `<h4>小贴士</h4><div class="tips-box">${esc(d.tips)}</div>`;
+  if(d && d.categories && d.categories.length) html += `<div class="tagline">${d.categories.map(c=>`<span class="ing-chip">${esc(c)}</span>`).join('')}</div>`;
+  if(d && d.url) html += `<div style="margin-top:4px"><a class="src-link" href="${esc(d.url)}" target="_blank" rel="noopener noreferrer">下厨房原帖 ↗</a></div>`;
+  if(r.source==='local' && r.adapted_from) html += `<div class="hint">改编自 #${r.adapted_from}</div>`;
+  return html;
 }
 $('#results').addEventListener('click', async e=>{
   const t = e.target;
@@ -295,8 +362,7 @@ $('#results').addEventListener('click', async e=>{
       box.innerHTML = '<div class="hint">加载做法…</div>'; box.style.display='block';
       try{
         const r = await api('/api/recipes/'+id);
-        box.innerHTML = `<h4>食材</h4><ul>${r.ingredients.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>
-          <h4>做法</h4><ol>${r.steps.map(x=>`<li>${esc(x)}</li>`).join('')}</ol>`;
+        box.innerHTML = renderDetailHtml(r);
         box.dataset.loaded = '1';
       }catch(err){ box.innerHTML = `<div class="hint">${esc(err.message)}</div>`; }
     } else box.style.display='block';
@@ -311,6 +377,53 @@ $('#results').addEventListener('click', async e=>{
       state.dishes = d.dishes; renderMenu(); renderCorpusHint();
       t.textContent = '✓ 已在家宴'; toast('已加入家宴（'+servings+' 份）');
     }catch(err){ t.disabled=false; toast(err.message); }
+  }
+  if(t.classList.contains('edit-add')){
+    const id = +t.dataset.id;
+    const box = $('#edit-'+id);
+    if(box.style.display!=='none'){ box.style.display='none'; return; }
+    box.style.display = 'block';
+    if(!box.dataset.loaded){
+      box.innerHTML = '<div class="hint">加载菜谱…</div>';
+      try{
+        const r = await api('/api/recipes/'+id);
+        box.innerHTML = `<div style="font-weight:700;font-size:14px">✎ 编辑后加入家宴 <span class="hint" style="margin:0;font-weight:400">改完保存为自家版本，原下厨房菜谱不变</span></div>
+          <label>菜名</label><input class="e-name" maxlength="40" value="${esc(r.name)}">
+          <div class="row2"><div><label>份数</label><input class="e-serv" type="number" min="0.5" step="0.5" value="1"></div></div>
+          <label>食材（每行一条，带数量如 500克五花肉 才能参与汇总）</label>
+          <textarea class="e-ings">${esc(r.ingredients.join('\n'))}</textarea>
+          <label>做法（每行一步）</label>
+          <textarea class="e-steps">${esc(r.steps.join('\n'))}</textarea>
+          <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">
+            <button class="btn e-cancel">取消</button>
+            <button class="btn primary e-save" data-id="${id}">保存并加入家宴</button>
+          </div>`;
+        box.dataset.loaded = '1';
+      }catch(err){ box.innerHTML = `<div class="hint">${esc(err.message)}</div>`; }
+    }
+  }
+  if(t.classList.contains('e-cancel')){
+    const box = t.closest('.edit-box'); if(box) box.style.display='none';
+  }
+  if(t.classList.contains('e-save')){
+    const id = +t.dataset.id;
+    const box = $('#edit-'+id);
+    const name = box.querySelector('.e-name').value.trim();
+    const ings = box.querySelector('.e-ings').value.split('\n').map(s=>s.trim()).filter(Boolean);
+    const steps = box.querySelector('.e-steps').value.split('\n').map(s=>s.trim()).filter(Boolean);
+    const servings = parseFloat(box.querySelector('.e-serv').value) || 1;
+    if(!name){ toast('菜名不能为空'); return; }
+    if(!ings.length){ toast('至少保留一条食材'); return; }
+    t.disabled = true;
+    try{
+      const d = await api('/api/recipes', {method:'POST', body: JSON.stringify({
+        event_id: curEventId, name, author: nick(), added_by: nick(), servings,
+        ingredients: ings, steps, from_recipe_id: id
+      })});
+      state.dishes = d.dishes; renderMenu(); renderCorpusHint();
+      box.style.display = 'none';
+      toast('已保存为自家版本并加入家宴：' + name);
+    }catch(err){ t.disabled = false; toast(err.message); }
   }
 });
 

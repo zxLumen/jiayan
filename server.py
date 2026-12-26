@@ -24,7 +24,11 @@ DB_PATH = os.environ.get("JIAYAN_DB", os.path.join(ROOT, "jiayan.db"))
 CORPUS_PATH = os.environ.get(
     "JIAYAN_CORPUS", os.path.join(ROOT, "data", "xcf_recipes.jsonl.gz")
 )
+ENRICHED_PATH = os.environ.get(
+    "JIAYAN_ENRICHED", os.path.join(ROOT, "data", "xcf_enriched.jsonl.gz")
+)
 STATIC_INDEX = os.path.join(ROOT, "static", "index.html")
+STATIC_IMG_DIR = os.path.join(ROOT, "static", "img")
 HOST = os.environ.get("JIAYAN_HOST", "127.0.0.1")
 PORT = int(os.environ.get("JIAYAN_PORT", "8101"))
 MAX_BODY = 64 * 1024
@@ -340,7 +344,11 @@ CREATE TABLE IF NOT EXISTS recipes (
   ingredients TEXT NOT NULL,
   steps TEXT NOT NULL,
   search_blob TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  xcf_id TEXT,
+  image TEXT DEFAULT '',
+  detail_json TEXT,
+  adapted_from INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_recipes_source ON recipes(source);
 CREATE TABLE IF NOT EXISTS events (
@@ -413,12 +421,64 @@ def import_corpus(conn: sqlite3.Connection, path: str) -> int:
     return n
 
 
+def _migrate(conn: sqlite3.Connection):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(recipes)")}
+    for col, ddl in (("xcf_id", "TEXT"), ("image", "TEXT DEFAULT ''"), ("detail_json", "TEXT"),
+                     ("adapted_from", "INTEGER")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE recipes ADD COLUMN {col} {ddl}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_recipes_xcf_id"
+                 " ON recipes(xcf_id) WHERE xcf_id IS NOT NULL")
+
+
+def import_enriched(conn: sqlite3.Connection, path: str) -> int:
+    """把采集到的下厨房图文详情（data/xcf_enriched.jsonl.gz）导入 recipes。幂等。"""
+    if not path or not os.path.exists(path):
+        return 0
+    opener = gzip.open if path.endswith(".gz") else open
+    n_new = 0
+    with opener(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            rid = str(r.get("id") or "").strip()
+            name = str(r.get("name") or "").strip()
+            ings = r.get("ingredients") or []
+            steps = r.get("steps") or []
+            if not rid or not name or not ings or not steps:
+                continue
+            if conn.execute("SELECT 1 FROM recipes WHERE xcf_id=?", (rid,)).fetchone():
+                continue
+            cats = r.get("categories") or []
+            dish = str(cats[0]) if cats else ""
+            blob = " ".join([name, dish, str(r.get("author") or ""), r.get("desc") or "",
+                             " ".join(ings), " ".join(steps),
+                             " ".join(r.get("labels") or [])]).lower()[:6000]
+            conn.execute(
+                "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+                "search_blob,created_at,xcf_id,image,detail_json)"
+                " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?)",
+                (name, dish, (r.get("desc") or "")[:2000], str(r.get("author") or ""),
+                 json.dumps(ings, ensure_ascii=False), json.dumps(steps, ensure_ascii=False),
+                 blob, _now(), rid, r.get("cover") or "", json.dumps(r, ensure_ascii=False)))
+            n_new += 1
+    conn.commit()
+    if n_new:
+        global _enriched_cache
+        _enriched_cache = None
+    return n_new
+
+
 def init_db():
     first = not os.path.exists(DB_PATH)
     conn = connect()
     conn.executescript(SCHEMA)
-    if first:
-        pass
+    _migrate(conn)
     cur = conn.execute("SELECT COUNT(*) c FROM recipes WHERE source='xcf'")
     have = cur.fetchone()["c"]
     if have == 0 and os.path.exists(CORPUS_PATH):
@@ -426,6 +486,12 @@ def init_db():
         n = import_corpus(conn, CORPUS_PATH)
         conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('corpus_imported',?)", (str(n),))
         print(f"[jiayan] imported {n} xiachufang recipes in {time.time()-t0:.2f}s", flush=True)
+    if os.path.exists(ENRICHED_PATH):
+        t0 = time.time()
+        ne = import_enriched(conn, ENRICHED_PATH)
+        if ne:
+            print(f"[jiayan] imported {ne} enriched xiachufang recipes (images+detail)"
+                  f" in {time.time()-t0:.2f}s", flush=True)
     conn.execute("SELECT COUNT(*) c FROM events")
     if conn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 0:
         conn.execute("INSERT INTO events(name,date,created_at) VALUES(?,?,?)",
@@ -438,47 +504,125 @@ SAMPLE_NAMES = ["红烧肉", "番茄炒蛋", "可乐鸡翅", "清蒸鲈鱼", "�
                 "宫保鸡丁", "酸辣土豆丝", "蒜蓉西兰花", "紫菜蛋花汤", "红烧排骨", "地三鲜"]
 
 
+def _detail_public(detail_json: str | None) -> dict | None:
+    if not detail_json:
+        return None
+    try:
+        d = json.loads(detail_json)
+    except Exception:
+        return None
+    return {
+        "xcf_id": d.get("id"), "rating": d.get("score") or "",
+        "stats": d.get("stats") or {}, "difficulty": d.get("difficulty") or "",
+        "duration": d.get("duration") or "", "published_at": d.get("published_at") or "",
+        "categories": d.get("categories") or [], "labels": d.get("labels") or [],
+        "tips": d.get("tips") or "", "url": d.get("url") or "",
+        "author_avatar": d.get("author_avatar") or "",
+        "ingredients_detail": d.get("ingredients_detail") or [],
+        "step_images": d.get("step_images") or [],
+    }
+
+
+def _search_meta(r: sqlite3.Row) -> dict:
+    keys = r.keys()
+    img = (r["image"] if "image" in keys else "") or ""
+    dj = r["detail_json"] if "detail_json" in keys else None
+    rating, cooked = "", ""
+    if dj:
+        try:
+            d = json.loads(dj)
+            rating = d.get("score") or ""
+            cooked = (d.get("stats") or {}).get("cooked") or ""
+        except Exception:
+            pass
+    return {"image": img, "rating": rating, "cooked": cooked, "enriched": bool(dj)}
+
+
 def _row_recipe_brief(r: sqlite3.Row) -> dict:
     ings = json.loads(r["ingredients"])
     steps = json.loads(r["steps"])
+    keys = r.keys()
+    img = (r["image"] if "image" in keys else "") or ""
+    dj = r["detail_json"] if "detail_json" in keys else None
     return {"id": r["id"], "source": r["source"], "name": r["name"], "dish": r["dish"],
             "author": r["author"], "ingredients": ings, "steps": steps,
-            "description": r["description"]}
+            "description": r["description"], "image": img,
+            "adapted_from": (r["adapted_from"] if "adapted_from" in keys else None),
+            "detail": _detail_public(dj)}
+
+
+_enriched_cache = None
+_enriched_lock = threading.Lock()
+
+
+def _enriched_rows(conn: sqlite3.Connection) -> list[dict]:
+    """带图文详情的菜谱（约 700 条）常驻内存，避免每次搜索二次全表扫描。"""
+    global _enriched_cache
+    if _enriched_cache is None:
+        with _enriched_lock:
+            if _enriched_cache is None:
+                rows = conn.execute(
+                    "SELECT id, source, name, dish, author, search_blob, image, detail_json"
+                    " FROM recipes WHERE detail_json IS NOT NULL").fetchall()
+                _enriched_cache = [dict(r) for r in rows]
+    return _enriched_cache
 
 
 def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
     q = (q or "").strip()[:40]
     limit = max(1, min(limit, MAX_LIMIT))
+    cols = "id, source, name, dish, author, search_blob, image, detail_json"
     if not q:
         out, seen = [], set()
         for nm in SAMPLE_NAMES:
             r = conn.execute(
-                "SELECT * FROM recipes WHERE name=? ORDER BY source='local' DESC, id ASC LIMIT 1",
+                "SELECT * FROM recipes WHERE name=?"
+                " ORDER BY (detail_json IS NOT NULL) DESC, source='local' DESC, id ASC LIMIT 1",
                 (nm,)).fetchone()
             if r and r["id"] not in seen:
                 seen.add(r["id"])
-                out.append(_row_recipe_brief(r))
+                out.append(r)
+        if len(out) < 12:
+            for r in conn.execute(
+                    "SELECT * FROM recipes WHERE source='xcf' AND detail_json IS NOT NULL"
+                    " ORDER BY id ASC LIMIT 60").fetchall():
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    out.append(r)
+                if len(out) >= 12:
+                    break
         if len(out) < 12:
             for r in conn.execute(
                     "SELECT * FROM recipes WHERE source='xcf' ORDER BY id ASC LIMIT 40").fetchall():
                 if r["id"] not in seen:
                     seen.add(r["id"])
-                    out.append(_row_recipe_brief(r))
+                    out.append(r)
                 if len(out) >= 12:
                     break
-        return [{"id": x["id"], "source": x["source"], "name": x["name"], "dish": x["dish"],
-                 "author": x["author"], "ingredients_preview": x["ingredients"][:5],
-                 "steps_count": len(x["steps"])} for x in out[:12]]
+        items = []
+        for r in out[:12]:
+            b = _row_recipe_brief(r)
+            items.append({"id": b["id"], "source": b["source"], "name": b["name"],
+                          "dish": b["dish"], "author": b["author"],
+                          "ingredients_preview": b["ingredients"][:5],
+                          "steps_count": len(b["steps"]),
+                          **_search_meta(r)})
+        return items
 
     tokens = [t.lower() for t in q.split() if t.strip()][:5]
     where = " AND ".join(["search_blob LIKE ?"] * len(tokens))
     params = ["%" + t + "%" for t in tokens]
     order = " + ".join(["(name LIKE ?)"] * len(tokens)) + " + (dish LIKE ?)"
     order_params = ["%" + t + "%" for t in tokens] + ["%" + tokens[0] + "%"]
-    rows = conn.execute(
-        f"SELECT id, source, name, dish, author, search_blob FROM recipes"
-        f" WHERE {where} ORDER BY {order} DESC, length(name) ASC, id ASC LIMIT 400",
-        params + order_params).fetchall()
+    enr = [r for r in _enriched_rows(conn)
+           if all(t in (r["search_blob"] or "") for t in tokens)][:150]
+    general = (f"SELECT {cols} FROM recipes WHERE {where}"
+               f" ORDER BY {order} DESC, length(name) ASC, id ASC LIMIT 400")
+    rows, seen = [], set()
+    for r in enr + [dict(x) for x in conn.execute(general, params + order_params).fetchall()]:
+        if r["id"] not in seen:
+            seen.add(r["id"])
+            rows.append(r)
     scored = []
     qlow = q.lower()
     for r in rows:
@@ -499,6 +643,8 @@ def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[di
                 score += 4
         if r["source"] == "local":
             score += 6
+        if r["detail_json"]:
+            score += 30  # 有图文详情的优先
         score -= min(len(name), 30) * 0.2
         scored.append((score, r))
     scored.sort(key=lambda x: (-x[0], len(x[1]["name"]), x[1]["id"]))
@@ -508,17 +654,18 @@ def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[di
     by_id = {r["id"]: (score, r) for score, r in top}
     placeholders = ",".join("?" * len(by_id))
     full = conn.execute(
-        f"SELECT id, ingredients, steps FROM recipes WHERE id IN ({placeholders})",
+        f"SELECT id, ingredients, steps, image, detail_json FROM recipes WHERE id IN ({placeholders})",
         list(by_id)).fetchall()
     detail = {r["id"]: r for r in full}
     out = []
     for score, r in top:
         d = detail[r["id"]]
         ings = json.loads(d["ingredients"])
+        meta = _search_meta(d)
         out.append({"id": r["id"], "source": r["source"], "name": r["name"],
                     "dish": r["dish"], "author": r["author"],
                     "ingredients_preview": ings[:5], "steps_count": len(json.loads(d["steps"])),
-                    "score": round(score, 1)})
+                    "score": round(score, 1), **meta})
     return out
 
 
@@ -617,17 +764,35 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- helpers
     def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None):
+        hdrs = {
+            "Content-Type": ctype,
+            "Content-Length": str(len(body)),
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "same-origin",
+            "Cache-Control": "no-store",
+        }
+        hdrs.update(extra or {})
         self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
+        for k, v in hdrs.items():
             self.send_header(k, v)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def _serve_img(self, rel: str):
+        if not rel or ".." in rel or rel.startswith("/") or "\x00" in rel:
+            return self._err(404, "图片不存在")
+        base = os.path.realpath(STATIC_IMG_DIR)
+        fp = os.path.realpath(os.path.join(base, rel))
+        if not (fp == base or fp.startswith(base + os.sep)) or not os.path.isfile(fp):
+            return self._err(404, "图片不存在")
+        ext = os.path.splitext(fp)[1].lower()
+        ctype = {".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                 ".png": "image/png", ".gif": "image/gif"}.get(ext, "application/octet-stream")
+        with open(fp, "rb") as f:
+            data = f.read()
+        return self._send(200, data, ctype, {
+            "Cache-Control": "public, max-age=604800, immutable"})
 
     def _json(self, status: int, obj):
         self._send(status, json.dumps(obj, ensure_ascii=False).encode("utf-8"),
@@ -700,13 +865,17 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if method == "GET" and path == "/favicon.ico":
                 return self._send(204, b"", "image/x-icon")
+            if method == "GET" and path.startswith("/img/"):
+                return self._serve_img(path[len("/img/"):])
             if method == "GET" and path == "/healthz":
                 conn = connect()
                 n = conn.execute("SELECT COUNT(*) c FROM recipes").fetchone()["c"]
                 nx = conn.execute("SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
+                ne = conn.execute(
+                    "SELECT COUNT(*) c FROM recipes WHERE detail_json IS NOT NULL").fetchone()["c"]
                 conn.close()
                 return self._json(200, {"ok": True, "version": VERSION, "recipes": n,
-                                        "xcf_recipes": nx})
+                                        "xcf_recipes": nx, "enriched_recipes": ne})
             if method == "GET" and path == "/api/state":
                 conn = connect()
                 eid = _int((qs.get("event_id") or [None])[0])
@@ -803,9 +972,10 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._body_json()
                 name = self._clean_str(data.get("name"), 40)
                 author = self._clean_str(data.get("author"), 20, "家人") or "家人"
-                ings = self._clean_list(data.get("ingredients"), 30, 60)
-                steps = self._clean_list(data.get("steps"), 40, 200)
+                ings = self._clean_list(data.get("ingredients"), 40, 80)
+                steps = self._clean_list(data.get("steps"), 60, 600)
                 eid = _int(data.get("event_id"))
+                src_id = _int(data.get("from_recipe_id"))
                 try:
                     servings = float(data.get("servings") or 1)
                 except Exception:
@@ -823,13 +993,25 @@ class Handler(BaseHTTPRequestHandler):
                     if eid is None:
                         conn.close()
                         return self._err(400, "请先创建聚会")
-                blob = " ".join([name, author, " ".join(ings), " ".join(steps)]).lower()[:4000]
+                orig = None
+                if src_id:
+                    orig = conn.execute("SELECT id, name, image FROM recipes WHERE id=?",
+                                        (src_id,)).fetchone()
+                    if not orig:
+                        conn.close()
+                        return self._err(404, "原食谱不存在")
+                desc = self._clean_str(data.get("description"), 200)
+                if orig and not desc:
+                    desc = f"改编自下厨房《{orig['name']}》"
+                blob = " ".join([name, desc, author, " ".join(ings), " ".join(steps)]).lower()[:4000]
                 cur = conn.execute(
-                    "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,search_blob,created_at)"
-                    " VALUES('local',?,?,?,?,?,?,?,?)",
-                    (name, "", self._clean_str(data.get("description"), 200), author,
+                    "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+                    "search_blob,created_at,image,adapted_from)"
+                    " VALUES('local',?,?,?,?,?,?,?,?,?,?)",
+                    (name, "", desc, author,
                      json.dumps(ings, ensure_ascii=False),
-                     json.dumps(steps, ensure_ascii=False), blob, _now()))
+                     json.dumps(steps, ensure_ascii=False), blob, _now(),
+                     (orig["image"] or "") if orig else "", orig["id"] if orig else None))
                 rid = cur.lastrowid
                 conn.execute(
                     "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"

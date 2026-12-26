@@ -15,6 +15,7 @@ sys.path.insert(0, ROOT)
 TMP = tempfile.mkdtemp(prefix="jiayan-test-")
 os.environ["JIAYAN_DB"] = os.path.join(TMP, "test.db")
 os.environ["JIAYAN_CORPUS"] = os.path.join(TMP, "none.jsonl.gz")
+os.environ["JIAYAN_ENRICHED"] = os.path.join(TMP, "none_enriched.jsonl.gz")
 os.environ["JIAYAN_PORT"] = "0"
 import server as J  # noqa: E402
 
@@ -232,6 +233,90 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(st, 404)
         st, d = self.call("GET", "/api/nope")
         self.assertEqual(st, 404)
+
+    def test_5_enriched_detail_edit_and_static_img(self):
+        # 1) 导入一条图文详情记录
+        enr = os.path.join(TMP, "enriched.jsonl")
+        rec = {
+            "id": "900001", "name": "图文红烧肉", "desc": "带图的红烧肉做法",
+            "author": "测试作者", "author_avatar": "/img/xcf/900001/author.webp",
+            "cover": "/img/xcf/900001/cover.webp",
+            "ingredients": ["500克五花肉", "2个鸡蛋"],
+            "ingredients_detail": [{"name": "五花肉", "amount": "500克"},
+                                   {"name": "鸡蛋", "amount": "2个"}],
+            "steps": ["肉切块焯水", "小火炖 60 分钟"],
+            "step_images": ["/img/xcf/900001/step1.webp", ""],
+            "tips": "小火慢炖更入味", "score": "8.9",
+            "stats": {"cooked": "100", "dishes": "120", "collects": "20", "pv": "3万"},
+            "difficulty": "简单", "duration": "30分钟", "published_at": "2026-01-01",
+            "categories": ["家常菜"], "labels": ["No.9 | 荣誉殿堂"],
+            "url": "https://www.xiachufang.com/recipe/900001/",
+        }
+        with open(enr, "w", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        conn = J.connect()
+        self.assertEqual(J.import_enriched(conn, enr), 1)
+        self.assertEqual(J.import_enriched(conn, enr), 0)  # 幂等
+        conn.close()
+
+        # 2) 搜索命中图文菜谱，结果带 image / rating / enriched
+        st, r = self.call("GET", "/api/recipes/search?q=" + urllib.parse.quote("图文红烧肉"))
+        hit = next(x for x in r["results"] if x["name"] == "图文红烧肉")
+        self.assertTrue(hit["enriched"])
+        self.assertEqual(hit["image"], "/img/xcf/900001/cover.webp")
+        self.assertEqual(hit["rating"], "8.9")
+        rid = hit["id"]
+
+        # 3) 详情包含图片/步骤图/小贴士/评分/原帖
+        st, det = self.call("GET", f"/api/recipes/{rid}")
+        self.assertEqual(det["detail"]["tips"], "小火慢炖更入味")
+        self.assertEqual(det["detail"]["url"], "https://www.xiachufang.com/recipe/900001/")
+        self.assertEqual(det["detail"]["step_images"][0], "/img/xcf/900001/step1.webp")
+        self.assertEqual(det["detail"]["rating"], "8.9")
+
+        # 4) 编辑后加入家宴：生成自家版本（local），保留来源、图片，修改后的食材生效
+        st, state = self.call("POST", "/api/events", {"name": "图文宴", "date": "2026-12-28"})
+        eid = state["event"]["id"]
+        st, d = self.call("POST", "/api/recipes", {
+            "event_id": eid, "name": "我家少油红烧肉", "author": "小王", "servings": 1,
+            "ingredients": ["300克五花肉", "3个鸡蛋", "适量冰糖"],
+            "steps": ["五花肉切块", "少油煸炒后炖 40 分钟"],
+            "from_recipe_id": rid})
+        self.assertEqual(st, 200)
+        new_rid = d["recipe_id"]
+        self.assertNotEqual(new_rid, rid)
+        dish = next(x for x in d["dishes"] if x["recipe_id"] == new_rid)
+        self.assertEqual(dish["name"], "我家少油红烧肉")
+        self.assertEqual(dish["ingredients"], ["300克五花肉", "3个鸡蛋", "适量冰糖"])
+        st, det2 = self.call("GET", f"/api/recipes/{new_rid}")
+        self.assertEqual(det2["source"], "local")
+        self.assertEqual(det2["image"], "/img/xcf/900001/cover.webp")
+        self.assertEqual(det2["adapted_from"], rid)
+        self.assertIn("改编自下厨房《图文红烧肉》", det2["description"])
+        st, agg = self.call("GET", f"/api/events/{eid}/ingredients")
+        items = {it["key"]: it for it in agg["items"]}
+        self.assertEqual(items["五花肉|mass"]["qty_text"], "300 g")
+        self.assertEqual(items["鸡蛋|u:个"]["qty_text"], "3 个")
+
+        # 5) 图片静态服务 + 路径穿越拦截
+        imgdir = tempfile.mkdtemp(prefix="jiayan-img-")
+        os.makedirs(os.path.join(imgdir, "xcf", "900001"))
+        with open(os.path.join(imgdir, "xcf", "900001", "cover.webp"), "wb") as f:
+            f.write(b"RIFF\x00\x00\x00\x00WEBPVP8 ")
+        old = J.STATIC_IMG_DIR
+        J.STATIC_IMG_DIR = imgdir
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}/img/xcf/900001/cover.webp")
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "image/webp")
+                self.assertTrue(resp.read().startswith(b"RIFF"))
+            st, d = self.call("GET", "/img/xcf/900001/nope.webp")
+            self.assertEqual(st, 404)
+            st, d = self.call("GET", "/img/%2e%2e/%2e%2e/server.py")
+            self.assertEqual(st, 404)
+        finally:
+            J.STATIC_IMG_DIR = old
 
 
 import urllib.parse  # noqa: E402

@@ -41,7 +41,7 @@ def main():
             raise SystemExit("server failed to start")
         boot = time.time() - t0
         print(f"health: {h} boot={boot:.2f}s")
-        assert h["xcf_recipes"] == 23004, h
+        assert h["xcf_recipes"] == 23004 + 700 and h["enriched_recipes"] == 700, h
 
         # 1) 搜索（含空查询推荐）
         st, home = call("GET", "/api/recipes/search?q=")
@@ -83,13 +83,36 @@ def main():
             "steps": ["西红柿切块", "撒糖拌匀冷藏 10 分钟"]})
         assert st == 200 and len(d["dishes"]) == 3
 
+        # 3b) 图文详情 + 编辑后加入
+        st, res3 = call("GET", "/api/recipes/search?q=" + urllib.parse.quote("红烧肉") + "&limit=10")
+        rich = next((x for x in res3["results"] if x.get("image")), None)
+        assert rich is not None, "expected an enriched recipe with cover image for 红烧肉"
+        assert h.get("enriched_recipes", 0) > 0, h
+        print("rich hit:", rich["name"], rich["image"], "rating", rich.get("rating"),
+              "cooked", rich.get("cooked"))
+        st, det = call("GET", f"/api/recipes/{rich['id']}")
+        assert det["detail"] and det["detail"]["url"].startswith("https://www.xiachufang.com/recipe/")
+        assert det["detail"]["ingredients_detail"] and det["detail"]["tips"]
+        with urllib.request.urlopen(BASE + rich["image"], timeout=10) as r:
+            img = r.read()
+            assert r.status == 200 and r.headers.get("Content-Type") == "image/webp" and len(img) > 500
+        print("detail imgs:", len([x for x in det["detail"]["step_images"] if x]),
+              "tips len:", len(det["detail"]["tips"]), "cover bytes:", len(img))
+        st, d = call("POST", "/api/recipes", {
+            "event_id": eid, "name": "我家改良版红烧肉", "author": "小刘", "servings": 1,
+            "ingredients": ["300克五花肉", "1个土豆", "适量盐"],
+            "steps": ["改自下厨房菜谱", "少油慢炖"], "from_recipe_id": rich["id"]})
+        assert st == 200, d
+        edited = next(x for x in d["dishes"] if x["name"] == "我家改良版红烧肉")
+        assert edited["ingredients"][0] == "300克五花肉"
+
         # 4) 汇总全员食材
         st, agg = call("GET", f"/api/events/{eid}/ingredients")
         print("agg stats:", agg["stats"])
         for it in agg["items"][:14]:
             print(f"  [{it['category']}] {it['name']} {it['qty_text']} <- "
                   + " + ".join(f"{b['dish']} {b['contribution']}" for b in it["breakdown"]))
-        assert agg["stats"]["dishes"] == 3 and agg["stats"]["items"] > 5
+        assert agg["stats"]["dishes"] == 4 and agg["stats"]["items"] > 5
 
         # 5) 采购清单：勾选、导出
         first_key = agg["items"][0]["key"]
@@ -100,7 +123,7 @@ def main():
         print("\n".join(text.splitlines()[:8]))
         st, shop2 = call("GET", f"/api/events/{eid}/shopping")
         assert sum(1 for x in shop2["items"] if x["checked"]) == 1
-        print("SMOKE OK: 3 dishes,", agg["stats"]["items"], "merged items, export", len(text), "chars")
+        print("SMOKE OK: 4 dishes,", agg["stats"]["items"], "merged items, export", len(text), "chars")
     finally:
         p.terminate()
         try:
