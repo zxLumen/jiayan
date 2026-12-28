@@ -424,7 +424,7 @@ class ApiTest(unittest.TestCase):
 
         # 4) 编辑后加入家宴：生成自家版本（local），保留来源、图片，修改后的食材生效
         st, state = self.call("POST", "/api/events",
-                              {"name": "图文宴", "date": "2026-12-28", "nickname": "小刘"})
+                              {"name": "图文宴", "date": "2026-12-28", "nickname": "阿明"})
         eid = state["event"]["id"]
         st, d = self.call("POST", "/api/recipes", {
             "event_id": eid, "name": "我家少油红烧肉", "author": "小王", "servings": 1,

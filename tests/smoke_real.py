@@ -74,7 +74,7 @@ def main():
 
         # 1.5) 访客创建自己的家宴（必须带昵称）
         st, state = call("POST", "/api/events",
-                         {"name": "周末家宴", "date": "2026-12-27", "nickname": "小刘"})
+                         {"name": "周末家宴", "date": "2026-12-27", "nickname": "阿明"})
         assert st == 200 and state["event"]["role"] == "owner"
         eid = state["event"]["id"]
         # 2) 选两道真菜谱加入家宴
@@ -83,7 +83,7 @@ def main():
         st, det = call("GET", f"/api/recipes/{hsr['id']}")
         print("picked:", det["name"], "| ings:", len(det["ingredients"]), "steps:", len(det["steps"]))
         st, d = call("POST", f"/api/events/{eid}/dishes",
-                     {"recipe_id": hsr["id"], "servings": 1, "added_by": "小刘"})
+                     {"recipe_id": hsr["id"], "servings": 1, "added_by": "阿明"})
         assert st == 200
         st, res2 = call("GET", "/api/recipes/search?q=" + urllib.parse.quote("番茄炒蛋") + "&limit=20")
         xhs = next(x for x in res2["results"] if "番茄" in x["name"] and "蛋" in x["name"])
@@ -113,7 +113,7 @@ def main():
         print("detail imgs:", len([x for x in det["detail"]["step_images"] if x]),
               "tips len:", len(det["detail"]["tips"]), "cover bytes:", len(img))
         st, d = call("POST", "/api/recipes", {
-            "event_id": eid, "name": "我家改良版红烧肉", "author": "小刘", "servings": 1,
+            "event_id": eid, "name": "我家改良版红烧肉", "author": "阿明", "servings": 1,
             "ingredients": ["300克五花肉", "1个土豆", "适量盐"],
             "steps": ["改自下厨房菜谱", "少油慢炖"], "from_recipe_id": rich["id"]})
         assert st == 200, d
