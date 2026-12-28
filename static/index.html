@@ -444,7 +444,7 @@ function renderResults(){
   if(!list.length){ $('#results').innerHTML = '<div class="empty">没搜到，换个关键词试试（如：红烧肉、土豆、鸡蛋）</div>'; return; }
   const base = (state.searchPage - 1) * state.searchPageSize;
   const q = state.searchQ || '';
-  const head = state.searchTotal ? `<div class="hint" style="margin:2px 0 4px">${q ? '' : '全部菜谱 · '}共 ${state.searchTotal} 条 · 第 ${state.searchPage} / ${Math.max(1, Math.ceil(state.searchTotal / state.searchPageSize))} 页（按排名）</div>` : '';
+  const head = state.searchTotal ? `<div class="hint" style="margin:2px 0 4px">${q ? '' : '全部菜谱 · 按做过人数排名 · '}共 ${state.searchTotal} 条 · 第 ${state.searchPage} / ${Math.max(1, Math.ceil(state.searchTotal / state.searchPageSize))} 页${q ? '（按排名）' : ''}</div>` : '';
   $('#results').innerHTML = head + list.map((r, i)=>{
     const added = inEvent(r.id);
     const meta = [];
@@ -494,6 +494,7 @@ function renderDetailHtml(r){
     if(meta.length) html += `<div class="rec-meta">${meta.join(' · ')}</div>`;
   }
   if(r.description) html += `<div class="detail-desc">${esc(r.description)}</div>`;
+  if(d && d.card_only) html += `<div class="hint" style="margin:4px 0;color:var(--accent)">这道菜目前只有封面与用料名，完整做法和步骤图待补全（已按做过人数进入榜单）。</div>`;
   if(d && d.source_name && d.source_name !== r.name){
     html += `<div class="hint" style="margin:2px 0 6px">下厨房对应原谱：《${esc(d.source_name)}》${d.match==='top'?'（近似匹配）':''}</div>`;
   }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import math
 import os
 import re
 import secrets
@@ -42,6 +43,9 @@ FRESH_CATALOG = os.environ.get(
 )
 FRESH_DETAILS = os.environ.get(
     "JIAYAN_FRESH_DETAILS", os.path.join(ROOT, "data", "fresh", "details_all.jsonl.gz")
+)
+FRESH_RANK = os.environ.get(
+    "JIAYAN_FRESH_RANK", os.path.join(ROOT, "data", "fresh", "rank_cards.jsonl.gz")
 )
 STATIC_INDEX = os.path.join(ROOT, "static", "index.html")
 STATIC_ADMIN = os.path.join(ROOT, "static", "admin.html")
@@ -491,7 +495,8 @@ CREATE TABLE IF NOT EXISTS recipes (
   detail_json TEXT,
   adapted_from INTEGER,
   owner_uid TEXT,
-  owner_event_id INTEGER
+  owner_event_id INTEGER,
+  heat REAL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_recipes_source ON recipes(source);
 CREATE TABLE IF NOT EXISTS events (
@@ -607,9 +612,12 @@ def _migrate(conn: sqlite3.Connection):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(recipes)")}
     for col, ddl in (("xcf_id", "TEXT"), ("image", "TEXT DEFAULT ''"), ("detail_json", "TEXT"),
                      ("adapted_from", "INTEGER"), ("owner_uid", "TEXT"),
-                     ("owner_event_id", "INTEGER")):
+                     ("owner_event_id", "INTEGER"), ("heat", "REAL DEFAULT 0")):
         if col not in cols:
             conn.execute(f"ALTER TABLE recipes ADD COLUMN {col} {ddl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_heat ON recipes(heat DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_xcf_heat"
+                 " ON recipes(source, heat DESC, id)")
     ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
     for col, ddl in (("owner_uid", "TEXT"), ("invite_token", "TEXT")):
         if col not in ecols:
@@ -787,8 +795,28 @@ def _open_text(path: str):
         open(path, encoding="utf-8")
 
 
+def _count_num(v) -> float:
+    """把「21835」「1.2万」之类热度值转成数字。"""
+    if v is None:
+        return 0.0
+    s = str(v).strip()
+    if not s:
+        return 0.0
+    m = re.match(r"^([\d.]+)\s*万", s)
+    if m:
+        try:
+            return float(m.group(1)) * 10000
+        except Exception:
+            return 0.0
+    m = re.match(r"^([\d.]+)", s)
+    try:
+        return float(m.group(1)) if m else 0.0
+    except Exception:
+        return 0.0
+
+
 def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_path=None,
-                         details_path=None, force: bool = False) -> int:
+                         details_path=None, rank_path=None, force: bool = False) -> int:
     """用一次性抓取的「下厨房 App 搜索快照 + 详情」重建离线菜谱目录（一个下厨房菜谱一条）。
 
     - recipes: 清掉旧的下厨房行，按 catalog 重建（保留 source='local' 家人投稿）
@@ -799,6 +827,7 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
     appsearch_path = appsearch_path or FRESH_APPSEARCH
     catalog_path = catalog_path or FRESH_CATALOG
     details_path = details_path or FRESH_DETAILS
+    rank_path = FRESH_RANK if rank_path is None else rank_path
     if not (appsearch_path and catalog_path and details_path and
             os.path.exists(appsearch_path) and os.path.exists(catalog_path) and
             os.path.exists(details_path)):
@@ -818,7 +847,20 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
                 continue
     with open(catalog_path, encoding="utf-8") as f:
         catalog = [l.strip() for l in f if l.strip()]
-    catalog = [cid for cid in dict.fromkeys(catalog) if cid in details]
+    rank_cards = {}
+    if rank_path and os.path.exists(rank_path):
+        with _open_text(rank_path) as f:
+            for line in f:
+                try:
+                    c = json.loads(line)
+                    if c.get("id") and c.get("name"):
+                        rank_cards[str(c["id"])] = c
+                except Exception:
+                    continue
+    known_ids = set(details) | set(rank_cards)
+    catalog = list(dict.fromkeys([cid for cid in catalog if cid in known_ids] +
+                                 [cid for cid in rank_cards if cid not in details]))
+    catalog_set = set(catalog)
     conn.execute("BEGIN")
     try:
         refs_rows = conn.execute(
@@ -826,7 +868,7 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
             " d.added_by, d.created_at FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
             " WHERE r.source='xcf'").fetchall()
         keep_old = {r["old_recipe_id"] for r in refs_rows
-                    if (not r["xcf_id"]) or (r["xcf_id"] not in details)}
+                    if (not r["xcf_id"]) or (r["xcf_id"] not in known_ids)}
         refs = [r for r in refs_rows if r["old_recipe_id"] not in keep_old]
         adapted = []
         for r in conn.execute(
@@ -844,23 +886,56 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
                          " (SELECT id FROM recipes WHERE source='xcf')")
             conn.execute("DELETE FROM recipes WHERE source='xcf'")
         now = _now()
+        n_full = n_card = 0
         for cid in catalog:
-            rec = details[cid]
-            cats = rec.get("categories") or []
-            dish = str(cats[0]) if cats else ""
-            ings = rec.get("ingredients") or []
-            steps = rec.get("steps") or []
-            blob = " ".join([rec.get("name", ""), dish, rec.get("author") or "",
-                             rec.get("desc") or "", " ".join(ings), " ".join(steps),
-                             " ".join(rec.get("labels") or [])]).lower()[:6000]
-            conn.execute(
-                "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
-                "search_blob,created_at,xcf_id,image,detail_json,adapted_from)"
-                " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?,NULL)",
-                (rec.get("name", ""), dish, (rec.get("desc") or "")[:2000],
-                 (rec.get("author") or "")[:40],
-                 json.dumps(ings, ensure_ascii=False), json.dumps(steps, ensure_ascii=False),
-                 blob, now, cid, rec.get("cover") or "", json.dumps(rec, ensure_ascii=False)))
+            if cid in details:
+                rec = details[cid]
+                cats = rec.get("categories") or []
+                dish = str(cats[0]) if cats else ""
+                ings = rec.get("ingredients") or []
+                steps = rec.get("steps") or []
+                blob = " ".join([rec.get("name", ""), dish, rec.get("author") or "",
+                                 rec.get("desc") or "", " ".join(ings), " ".join(steps),
+                                 " ".join(rec.get("labels") or [])]).lower()[:6000]
+                heat = _count_num((rec.get("stats") or {}).get("cooked"))
+                conn.execute(
+                    "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+                    "search_blob,created_at,xcf_id,image,detail_json,adapted_from,heat)"
+                    " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?,NULL,?)",
+                    (rec.get("name", ""), dish, (rec.get("desc") or "")[:2000],
+                     (rec.get("author") or "")[:40],
+                     json.dumps(ings, ensure_ascii=False), json.dumps(steps, ensure_ascii=False),
+                     blob, now, cid, rec.get("cover") or "", json.dumps(rec, ensure_ascii=False),
+                     heat))
+                n_full += 1
+            elif cid in rank_cards:
+                c = rank_cards[cid]
+                ings = c.get("ings") or []
+                steps = []
+                author = c.get("author") or ""
+                desc = c.get("desc") or ""
+                cover = f"/img/xcf/{cid}/cover.webp" if (
+                    c.get("cover_ident") or c.get("photo280") or c.get("has_cover")) else ""
+                heat = _count_num(c.get("cooked"))
+                rec = {"id": cid, "name": c.get("name", ""), "desc": desc, "author": author,
+                       "author_avatar": "", "cover": cover, "ingredients": ings,
+                       "ingredients_detail": [], "steps": [], "step_images": [], "tips": "",
+                       "score": str(c.get("score") or ""),
+                       "stats": {"cooked": str(c.get("cooked") or ""),
+                                 "dishes": str(c.get("dishes") or "")},
+                       "difficulty": "", "duration": "", "published_at": "",
+                       "categories": [], "labels": [],
+                       "url": f"https://www.xiachufang.com/recipe/{cid}/",
+                       "_card_only": True}
+                blob = " ".join([rec["name"], author, desc, " ".join(ings)]).lower()[:6000]
+                conn.execute(
+                    "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+                    "search_blob,created_at,xcf_id,image,detail_json,adapted_from,heat)"
+                    " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?,NULL,?)",
+                    (rec["name"], "", desc[:2000], author[:40],
+                     json.dumps(ings, ensure_ascii=False), "[]",
+                     blob, now, cid, cover, json.dumps(rec, ensure_ascii=False), heat))
+                n_card += 1
         id_map = {r["xcf_id"]: r["id"] for r in conn.execute(
             "SELECT id, xcf_id FROM recipes WHERE source='xcf' AND xcf_id IS NOT NULL")}
         for r in refs:
@@ -892,17 +967,17 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
                 nq += 1
         conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_v1','1')")
         conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_stats',?)",
-                     (json.dumps({"catalog": len(catalog), "queries": nq,
-                                  "event_dishes_migrated": len(refs),
+                     (json.dumps({"catalog": len(catalog), "full": n_full, "card_only": n_card,
+                                  "queries": nq, "event_dishes_migrated": len(refs),
                                   "ts": int(time.time())}),))
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
         raise
     _invalidate_cache()
-    print(f"[jiayan] fresh catalog imported: dishes={len(catalog)} queries={nq} "
-          f"event_dishes_migrated={len(refs)} kept_old={len(keep_old)} "
-          f"in {time.time()-t0:.2f}s", flush=True)
+    print(f"[jiayan] fresh catalog imported: dishes={len(catalog)} (full={n_full}, "
+          f"card_only={n_card}) queries={nq} event_dishes_migrated={len(refs)} "
+          f"kept_old={len(keep_old)} in {time.time()-t0:.2f}s", flush=True)
     return len(catalog)
 
 
@@ -1118,6 +1193,7 @@ def _detail_public(detail_json: str | None) -> dict | None:
         "duration": d.get("duration") or "", "published_at": d.get("published_at") or "",
         "categories": d.get("categories") or [], "labels": d.get("labels") or [],
         "tips": d.get("tips") or "", "url": d.get("url") or "",
+        "card_only": bool(d.get("_card_only")),
         "author_avatar": d.get("author_avatar") or "",
         "ingredients_detail": normalize_detail_ingredients(d.get("ingredients_detail") or []),
         "step_images": d.get("step_images") or [],
@@ -1164,7 +1240,7 @@ def _all_rows(conn: sqlite3.Connection) -> list[dict]:
             if _enriched_cache is None:
                 rows = conn.execute(
                     "SELECT id, source, name, dish, author, search_blob, image, detail_json,"
-                    " owner_event_id FROM recipes").fetchall()
+                    " owner_event_id, heat FROM recipes").fetchall()
                 _enriched_cache = [dict(r) for r in rows]
     return _enriched_cache
 
@@ -1382,6 +1458,8 @@ def _local_scored(conn: sqlite3.Connection, q: str, allowed_events=None):
             score += 6
         if r["detail_json"]:
             score += 30  # 有图文详情的优先
+        if r.get("heat"):
+            score += min(12.0, math.log10(float(r["heat"]) + 1) * 3)  # 同分时热门靠前
         score -= min(len(name), 30) * 0.2
         scored.append((score, r))
     scored.sort(key=lambda x: (-x[0], len(x[1]["name"] or ""), x[1]["id"]))
@@ -1470,8 +1548,8 @@ def search_recipes_page(conn: sqlite3.Connection, q: str, page: int = 1, page_si
             "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
         start = (page - 1) * page_size
         db_rows = conn.execute(
-            "SELECT * FROM recipes WHERE source='xcf' ORDER BY id ASC LIMIT ? OFFSET ?",
-            (page_size, start)).fetchall()
+            "SELECT * FROM recipes WHERE source='xcf' ORDER BY heat DESC, id ASC"
+            " LIMIT ? OFFSET ?", (page_size, start)).fetchall()
         ordered = []
         for i, r in enumerate(db_rows):
             rd = dict(r)

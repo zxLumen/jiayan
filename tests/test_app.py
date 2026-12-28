@@ -22,6 +22,7 @@ os.environ["JIAYAN_FULL_DETAILS"] = os.path.join(TMP, "none_details.jsonl")
 os.environ["JIAYAN_FRESH_APPSEARCH"] = os.path.join(TMP, "none_appsearch.jsonl.gz")
 os.environ["JIAYAN_FRESH_CATALOG"] = os.path.join(TMP, "none_catalog.txt")
 os.environ["JIAYAN_FRESH_DETAILS"] = os.path.join(TMP, "none_fresh_details.jsonl.gz")
+os.environ["JIAYAN_FRESH_RANK"] = os.path.join(TMP, "none_rank_cards.jsonl.gz")
 os.environ["JIAYAN_PORT"] = "0"
 import server as J  # noqa: E402
 
@@ -544,6 +545,25 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(J.import_fresh_catalog(conn, appsearch_path=appsearch_path,
                                                 catalog_path=catalog_path,
                                                 details_path=details_path), 0)
+        # 卡片型（无详情）目录：带 heat、card_only 标记、按热度排在浏览页前面
+        rank_path = os.path.join(d, "rank.jsonl")
+        with open(rank_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "900003", "name": "热门卡片菜", "author": "作者C",
+                                "score": "9.5", "cooked": "2.5万", "dishes": "30000",
+                                "ings": ["鸡蛋", "番茄"], "desc": "只有卡片",
+                                "cover_ident": "", "has_cover": False},
+                               ensure_ascii=False) + "\n")
+        n2 = J.import_fresh_catalog(conn, appsearch_path=appsearch_path,
+                                    catalog_path=catalog_path, details_path=details_path,
+                                    rank_path=rank_path, force=True)
+        self.assertEqual(n2, 3)
+        row = conn.execute("SELECT * FROM recipes WHERE xcf_id='900003'").fetchone()
+        self.assertAlmostEqual(row["heat"], 25000.0)
+        det3 = J._detail_public(row["detail_json"])
+        self.assertTrue(det3["card_only"])
+        self.assertEqual(row["steps"], "[]")
+        st, b = self.call("GET", "/api/recipes/search?q=&page=1&page_size=1")
+        self.assertEqual(b["results"][0]["name"], "热门卡片菜")  # 热度 2.5 万排第一
         conn.close()
 
     def test_7_isolation_invite_and_nickname(self):
@@ -730,18 +750,21 @@ class ApiTest(unittest.TestCase):
         # 没搜索词：直接分页浏览全量目录
         st, b1 = self.call("GET", "/api/recipes/search?q=&page=1&page_size=1")
         self.assertEqual(st, 200)
-        self.assertEqual(b1["total"], 2)
+        total_b = b1["total"]
+        self.assertGreaterEqual(total_b, 2)
         self.assertEqual(len(b1["results"]), 1)
         self.assertTrue(b1["has_more"])
         self.assertEqual(b1["results"][0]["rank"], 1)
         st, b2 = self.call("GET", "/api/recipes/search?q=&page=2&page_size=1")
-        self.assertEqual(b2["total"], 2)
-        self.assertFalse(b2["has_more"])
+        self.assertEqual(b2["total"], total_b)
         self.assertEqual(b2["results"][0]["rank"], 2)
         self.assertNotEqual(b2["results"][0]["id"], b1["results"][0]["id"])
-        st, b0 = self.call("GET", "/api/recipes/search?q=&page=3&page_size=1")
+        st, blast = self.call("GET", f"/api/recipes/search?q=&page={total_b}&page_size=1")
+        self.assertEqual(len(blast["results"]), 1)
+        self.assertFalse(blast["has_more"])
+        st, b0 = self.call("GET", f"/api/recipes/search?q=&page={total_b + 1}&page_size=1")
         self.assertEqual(b0["results"], [])
-        self.assertEqual(b0["total"], 2)
+        self.assertEqual(b0["total"], total_b)
         q = urllib.parse.quote("红烧肉")
         st, d = self.call("GET", f"/api/recipes/search?q={q}&page=1&page_size=1")
         self.assertEqual(st, 200)
