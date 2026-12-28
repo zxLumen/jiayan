@@ -72,9 +72,15 @@ textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 
 .row2{display:flex;gap:10px}
 .row2>div{flex:1}
 .formcard{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0}
-.dish{display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
-.dish:last-child{border-bottom:0}
-.dish .dname{font-weight:600;flex:1;min-width:0}
+.dish-wrap{border-bottom:1px solid var(--line)}
+.dish-wrap:last-child{border-bottom:0}
+.dish{display:flex;align-items:center;gap:10px;padding:9px 0}
+.dish .dname{font-weight:600;flex:1;min-width:0;cursor:pointer}
+.dish .dname:hover .dname-t{color:var(--accent);border-bottom-color:var(--accent)}
+.dname-t{border-bottom:1px dashed #d9cfc2}
+.caret{font-size:11px;color:var(--muted);margin-left:3px;display:inline-block;transition:transform .15s;vertical-align:middle}
+.caret.open{transform:rotate(90deg);color:var(--accent)}
+.dish-detail{border-top:1px dashed var(--line);padding:8px 0 12px}
 .dish .dname small{display:block;color:var(--muted);font-weight:400;font-size:12px}
 .stepper{display:flex;align-items:center;gap:2px}
 .stepper button{width:26px;height:26px;border:1px solid var(--line);background:#fff;border-radius:7px;cursor:pointer;line-height:1;font-size:15px;padding:0}
@@ -451,31 +457,62 @@ $('#submitRecipeBtn').addEventListener('click', async ()=>{
 });
 
 function renderMenu(){
-  $('#menuCount').textContent = state.dishes.length ? `· ${state.dishes.length} 道` : '';
+  $('#menuCount').textContent = state.dishes.length ? `· ${state.dishes.length} 道 · 点菜名看详细做法` : '';
   const box = $('#menu');
   if(!state.dishes.length){ box.innerHTML = '<div class="empty">家宴还没有菜。去「找菜谱」加菜，或上面提交一道家里的拿手菜。</div>'; return; }
   box.innerHTML = `<div class="formcard">` + state.dishes.map(d=>`
-    <div class="dish" data-did="${d.dish_id}">
-      <div class="dname">${esc(d.name)}<small>${esc(d.added_by||d.author||'家人')} 加入 · ${esc(d.source==='xcf'?'下厨房':'家人投稿')}${d.author&&d.author!==d.added_by?' · 作者 '+esc(d.author):''}${d.ingredients.length?' · '+d.ingredients.length+' 样食材':''}</small></div>
-      <div class="stepper">
-        <button class="sminus" data-did="${d.dish_id}" title="减半份">−</button>
-        <b>${(+d.servings).toFixed(1).replace(/\.0$/,'')} 份</b>
-        <button class="splus" data-did="${d.dish_id}" title="加 1 份">＋</button>
+    <div class="dish-wrap" data-did="${d.dish_id}">
+      <div class="dish" data-did="${d.dish_id}">
+        <div class="dname" data-did="${d.dish_id}" data-rid="${d.recipe_id}" title="点开看详细做法">
+          <span class="dname-t">${esc(d.name)}</span><span class="caret">▸</span>
+          <small>${esc(d.added_by||d.author||'家人')} 加入 · ${esc(d.source==='xcf'?'下厨房':'家人投稿')}${d.author&&d.author!==d.added_by?' · 作者 '+esc(d.author):''}${d.ingredients.length?' · '+d.ingredients.length+' 样食材':''}</small>
+        </div>
+        <div class="stepper">
+          <button class="sminus" data-did="${d.dish_id}" title="减半份">−</button>
+          <b>${(+d.servings).toFixed(1).replace(/\.0$/,'')} 份</b>
+          <button class="splus" data-did="${d.dish_id}" title="加 1 份">＋</button>
+        </div>
+        <button class="del" data-did="${d.dish_id}" title="移除">✕</button>
       </div>
-      <button class="del" data-did="${d.dish_id}" title="移除">✕</button>
+      <div class="dish-detail" id="mdetail-${d.dish_id}" style="display:none"></div>
     </div>`).join('') + `</div>`;
 }
 $('#menu').addEventListener('click', async e=>{
-  const t = e.target; const did = +t.dataset.did;
-  if(!did) return;
+  const t = e.target;
+  const dname = t.closest('.dname');
+  if(dname){
+    const wrap = dname.closest('.dish-wrap');
+    const did = +wrap.dataset.did;
+    const d = state.dishes.find(x=>x.dish_id===did); if(!d) return;
+    const box = $('#mdetail-'+did); const caret = dname.querySelector('.caret');
+    if(box.style.display!=='none'){ box.style.display='none'; caret.classList.remove('open'); dname.title='点开看详细做法'; return; }
+    box.style.display='block'; caret.classList.add('open'); dname.title='收起做法';
+    if(!box.dataset.loaded){
+      box.innerHTML = '<div class="hint">加载做法…</div>';
+      try{
+        const r = await api('/api/recipes/'+d.recipe_id);
+        box.innerHTML = renderDetailHtml(r);
+        box.dataset.loaded = '1';
+      }catch(err){ box.innerHTML = `<div class="hint">${esc(err.message)}</div>`; }
+    }
+    return;
+  }
+  const btn = t.closest('button'); if(!btn) return;
+  const did = +btn.dataset.did; if(!did) return;
   const d = state.dishes.find(x=>x.dish_id===did); if(!d) return;
   try{
-    if(t.classList.contains('sminus') || t.classList.contains('splus')){
-      let s = +d.servings + (t.classList.contains('splus') ? 1 : -0.5);
+    if(btn.classList.contains('sminus') || btn.classList.contains('splus')){
+      let s = +d.servings + (btn.classList.contains('splus') ? 1 : -0.5);
       if(s < 0.5) s = 0.5;
       const r = await api('/api/event_dishes/'+did, {method:'POST', body: JSON.stringify({servings:s})});
-      state.dishes = r.dishes; renderMenu();
-    } else if(t.classList.contains('del')){
+      state.dishes = r.dishes;
+      const cur = state.dishes.find(x=>x.dish_id===did);
+      if(cur){
+        cur.servings = s;
+        const b = btn.closest('.dish').querySelector('.stepper b');
+        if(b) b.textContent = (+s).toFixed(1).replace(/\.0$/,'') + ' 份';
+      } else renderMenu();
+    } else if(btn.classList.contains('del')){
       const r = await api('/api/event_dishes/'+did, {method:'DELETE'});
       state.dishes = r.dishes; renderMenu(); renderCorpusHint(); toast('已移出家宴'); renderResults();
     }
