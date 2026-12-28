@@ -1324,49 +1324,12 @@ def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20,
     return _search_local_fallback(conn, q, limit, allowed)
 
 
-def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20,
-                           allowed_events=None) -> list[dict]:
+def _local_scored(conn: sqlite3.Connection, q: str, allowed_events=None):
+    """本地全文打分（App 搜索快照之外的补充/兜底）：返回 [(score, row_dict)]。"""
     q = (q or "").strip()[:40]
-    limit = max(1, min(limit, MAX_LIMIT))
-    allowed = set(allowed_events or [])
     if not q:
-        out, seen = [], set()
-        for nm in SAMPLE_NAMES:
-            r = conn.execute(
-                "SELECT * FROM recipes WHERE name=?"
-                " ORDER BY (detail_json IS NOT NULL) DESC, source='local' DESC, id ASC LIMIT 1",
-                (nm,)).fetchone()
-            if r and r["id"] not in seen and (
-                    r["source"] == "xcf" or r["owner_event_id"] in allowed):
-                seen.add(r["id"])
-                out.append(r)
-        if len(out) < 12:
-            for r in conn.execute(
-                    "SELECT * FROM recipes WHERE source='xcf' AND detail_json IS NOT NULL"
-                    " ORDER BY id ASC LIMIT 60").fetchall():
-                if r["id"] not in seen:
-                    seen.add(r["id"])
-                    out.append(r)
-                if len(out) >= 12:
-                    break
-        if len(out) < 12:
-            for r in conn.execute(
-                    "SELECT * FROM recipes WHERE source='xcf' ORDER BY id ASC LIMIT 40").fetchall():
-                if r["id"] not in seen:
-                    seen.add(r["id"])
-                    out.append(r)
-                if len(out) >= 12:
-                    break
-        items = []
-        for r in out[:12]:
-            b = _row_recipe_brief(r)
-            items.append({"id": b["id"], "source": b["source"], "name": b["name"],
-                          "dish": b["dish"], "author": b["author"],
-                          "ingredients_preview": b["ingredients"][:5],
-                          "steps_count": len(b["steps"]),
-                          **_search_meta(r)})
-        return items
-
+        return []
+    allowed = set(allowed_events or [])
     tokens = [t.lower() for t in q.split() if t.strip()][:5]
     qlow = q.lower()
     qlow_ns = re.sub(r"\s+", "", qlow)
@@ -1416,28 +1379,111 @@ def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20,
             score += 30  # 有图文详情的优先
         score -= min(len(name), 30) * 0.2
         scored.append((score, r))
-    scored.sort(key=lambda x: (-x[0], len(x[1]["name"]), x[1]["id"]))
-    top = scored[:limit]
-    if not top:
+    scored.sort(key=lambda x: (-x[0], len(x[1]["name"] or ""), x[1]["id"]))
+    return scored
+
+
+def _hydrate_rows(conn, ordered):
+    """ordered: [(row_dict, score, app_rank, rank)] → 补齐 ingredients/steps 的卡片列表。"""
+    if not ordered:
         return []
-    placeholders = ",".join("?" * len(top))
+    ids = [x[0]["id"] for x in ordered]
+    ph = ",".join("?" * len(ids))
     full = conn.execute(
-        f"SELECT id, ingredients, steps FROM recipes WHERE id IN ({placeholders})",
-        [r["id"] for _, r in top]).fetchall()
+        f"SELECT id, ingredients, steps FROM recipes WHERE id IN ({ph})", ids).fetchall()
     detail = {r["id"]: r for r in full}
     out = []
-    for score, r in top:
+    for r, score, app_rank, rank in ordered:
         d = detail.get(r["id"])
         if d is None:
             continue
         ings = json.loads(d["ingredients"])
-        out.append({"id": r["id"], "source": r["source"], "name": r["name"],
-                    "dish": r["dish"], "author": r["author"],
-                    "ingredients_preview": ings[:5], "steps_count": len(json.loads(d["steps"])),
-                    "score": round(score, 1), "image": r["image"] or "",
-                    "rating": _rating(r["detail_json"]), "cooked": _cooked(r["detail_json"]),
-                    "enriched": bool(r["detail_json"])})
+        item = {"id": r["id"], "source": r["source"], "name": r["name"],
+                "dish": r["dish"] or "", "author": r["author"] or "",
+                "ingredients_preview": ings[:5],
+                "steps_count": len(json.loads(d["steps"])),
+                "score": round(score, 1), "image": r["image"] or "",
+                "rating": _rating(r["detail_json"]), "cooked": _cooked(r["detail_json"]),
+                "enriched": bool(r["detail_json"])}
+        if rank is not None:
+            item["rank"] = rank
+        if app_rank is not None:
+            item["app_rank"] = app_rank
+        out.append(item)
     return out
+
+
+def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20,
+                           allowed_events=None) -> list[dict]:
+    q = (q or "").strip()[:40]
+    limit = max(1, min(limit, MAX_LIMIT))
+    allowed = set(allowed_events or [])
+    if not q:
+        out, seen = [], set()
+        for nm in SAMPLE_NAMES:
+            r = conn.execute(
+                "SELECT * FROM recipes WHERE name=?"
+                " ORDER BY (detail_json IS NOT NULL) DESC, source='local' DESC, id ASC LIMIT 1",
+                (nm,)).fetchone()
+            if r and r["id"] not in seen and (
+                    r["source"] == "xcf" or r["owner_event_id"] in allowed):
+                seen.add(r["id"])
+                out.append(r)
+        if len(out) < 12:
+            for r in conn.execute(
+                    "SELECT * FROM recipes WHERE source='xcf' AND detail_json IS NOT NULL"
+                    " ORDER BY id ASC LIMIT 60").fetchall():
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    out.append(r)
+                if len(out) >= 12:
+                    break
+        items = []
+        for r in out[:12]:
+            b = _row_recipe_brief(r)
+            items.append({"id": b["id"], "source": b["source"], "name": b["name"],
+                          "dish": b["dish"], "author": b["author"],
+                          "ingredients_preview": b["ingredients"][:5],
+                          "steps_count": len(b["steps"]),
+                          **_search_meta(r)})
+        return items
+    scored = _local_scored(conn, q, allowed)[:limit]
+    ordered = [(r, sc, None, i + 1) for i, (sc, r) in enumerate(scored)]
+    return _hydrate_rows(conn, ordered)
+
+
+def search_recipes_page(conn: sqlite3.Connection, q: str, page: int = 1, page_size: int = 20,
+                        allowed_events=None) -> dict:
+    """按排名返回全量结果并分页：App 搜索快照排名在前，其后是本地全文匹配（去重）。"""
+    q = (q or "").strip()[:40]
+    page = max(1, int(page or 1))
+    page_size = max(1, min(int(page_size or 20), 60))
+    allowed = set(allowed_events or [])
+    if not q:
+        items = search_recipes(conn, "", 12, allowed)
+        return {"total": len(items), "page": 1, "page_size": page_size,
+                "has_more": False, "results": items if page == 1 else []}
+    rows = _all_rows(conn)
+    by_id = {r["id"]: r for r in rows}
+    app_ids = [rid for rid in (_app_search_ids(conn, q) or []) if rid in by_id]
+    app_set = set(app_ids)
+    local = [(sc, r) for sc, r in _local_scored(conn, q, allowed) if r["id"] not in app_set]
+    ordered = []
+    for rank, rid in enumerate(app_ids):
+        ordered.append((by_id[rid], max(1.0, 100 - rank * 2), rank + 1, rank + 1))
+    for sc, r in local:
+        ordered.append((r, sc, None, None))
+    total = len(ordered)
+    start = (page - 1) * page_size
+    sl = ordered[start:start + page_size]
+    for i, item in enumerate(sl):
+        # 全局名次填到 rank（本地命中没有 app_rank）
+        item_list = list(item)
+        item_list[3] = start + i + 1
+        sl[i] = tuple(item_list)
+    results = _hydrate_rows(conn, sl)
+    return {"total": total, "page": page, "page_size": page_size,
+            "has_more": start + len(sl) < total, "results": results}
 
 
 def _rating(dj):
@@ -1840,13 +1886,18 @@ class Handler(BaseHTTPRequestHandler):
 
             if method == "GET" and path == "/api/recipes/search":
                 q = (qs.get("q") or [""])[0]
-                limit = _int((qs.get("limit") or [20])[0]) or 20
+                page = _int((qs.get("page") or [1])[0]) or 1
+                page_size = _int((qs.get("page_size") or qs.get("limit") or [20])[0]) or 20
                 uid = self._uid(True)
                 conn = connect()
                 allowed = set(my_event_ids(conn, uid))
-                res = search_recipes(conn, q, limit, allowed_events=allowed)
+                res = search_recipes_page(conn, q, page, page_size, allowed_events=allowed)
                 conn.close()
-                return self._json(200, {"q": q, "count": len(res), "results": res})
+                return self._json(200, {"q": q, "count": len(res["results"]),
+                                        "total": res["total"], "page": res["page"],
+                                        "page_size": res["page_size"],
+                                        "has_more": res["has_more"],
+                                        "results": res["results"]})
 
             m = re.match(r"^/api/recipes/(\d+)$", path)
             if method == "GET" and m:

@@ -118,6 +118,8 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
 @media(max-width:480px){.brand small{display:none}.tab{font-size:13px}}
 .me-nick{font-size:12px;color:var(--muted);max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .inp.full{width:100%;padding:9px 10px;font-size:14px}
+.pager{display:flex;align-items:center;justify-content:center;gap:10px;margin:14px 0 6px;flex-wrap:wrap}
+.rank{font-size:12px;color:var(--muted);margin-right:4px}
 </style>
 </head>
 <body>
@@ -219,7 +221,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
 const $ = s => document.querySelector(s);
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const SAMPLE = ["红烧肉","番茄炒蛋","可乐鸡翅","清蒸鲈鱼","糖醋排骨","麻婆豆腐","宫保鸡丁","酸辣土豆丝","蒜蓉西兰花","紫菜蛋花汤"];
-const state = {event:null, events:[], dishes:[], me:{uid:'',nickname:''}, corpus:0, searchResults:[], expanded:{}};
+const state = {event:null, events:[], dishes:[], me:{uid:'',nickname:''}, corpus:0, searchResults:[], expanded:{}, searchQ:'', searchPage:1, searchPageSize:20, searchTotal:0, searchHasMore:false};
 let curEventId = null;
 let activeTab = 'search';
 let pendingInvite = new URLSearchParams(location.search).get('invite') || '';
@@ -410,14 +412,27 @@ $('#searchBtn').addEventListener('click', doSearch);
 $('#q').addEventListener('keydown', e=>{ if(e.key==='Enter') doSearch(); });
 
 let searchSeq = 0;
-async function doSearch(){
+function pagerHtml(){
+  const total = state.searchTotal || 0, ps = state.searchPageSize || 20;
+  if (total <= ps) return '';
+  const pages = Math.max(1, Math.ceil(total / ps));
+  return `<div class="pager">
+    <button class="btn" data-page="${state.searchPage - 1}" ${state.searchPage <= 1 ? 'disabled' : ''}>上一页</button>
+    <span class="stat">第 ${state.searchPage} / ${pages} 页 · 共 ${total} 条</span>
+    <button class="btn" data-page="${state.searchPage + 1}" ${!state.searchHasMore ? 'disabled' : ''}>下一页</button>
+  </div>`;
+}
+async function doSearch(page){
   const q = $('#q').value.trim();
+  page = Math.max(1, +(page || 1));
   const seq = ++searchSeq;
-  $('#results').innerHTML = '<div class="empty">检索中…</div>';
+  const isNew = (page === 1) || (state.searchQ !== q);
+  if (isNew) $('#results').innerHTML = '<div class="empty">检索中…</div>';
   try{
-    const d = await api('/api/recipes/search?q='+encodeURIComponent(q)+'&limit=20');
+    const d = await api('/api/recipes/search?q='+encodeURIComponent(q)+'&page='+page+'&page_size='+state.searchPageSize);
     if(seq!==searchSeq) return;
-    state.searchResults = d.results; state.expanded = {};
+    state.searchResults = d.results; state.searchQ = q; state.expanded = {};
+    state.searchPage = d.page; state.searchTotal = d.total; state.searchHasMore = d.has_more;
     renderResults();
   }catch(err){ $('#results').innerHTML = `<div class="empty">${esc(err.message)}</div>`; }
 }
@@ -425,18 +440,23 @@ function inEvent(recipeId){ return state.dishes.some(d=>d.recipe_id===recipeId);
 function renderResults(){
   const list = state.searchResults;
   if(!list.length){ $('#results').innerHTML = '<div class="empty">没搜到，换个关键词试试（如：红烧肉、土豆、鸡蛋）</div>'; return; }
-  $('#results').innerHTML = list.map(r=>{
+  const base = (state.searchPage - 1) * state.searchPageSize;
+  const q = state.searchQ || '';
+  const head = q && state.searchTotal ? `<div class="hint" style="margin:2px 0 4px">共 ${state.searchTotal} 条 · 第 ${state.searchPage} / ${Math.max(1, Math.ceil(state.searchTotal / state.searchPageSize))} 页（按排名）</div>` : '';
+  $('#results').innerHTML = head + list.map((r, i)=>{
     const added = inEvent(r.id);
     const meta = [];
     if(r.rating) meta.push(`<span class="star">★ ${esc(r.rating)}</span>`);
     if(r.cooked) meta.push(`${esc(r.cooked)} 人做过`);
     if(r.author) meta.push(esc(r.author));
     if(r.dish) meta.push(esc(r.dish));
+    const rk = r.rank || (base + i + 1);
     return `<div class="card" data-rid="${r.id}">
       <div class="rec-top">
         ${r.image?`<img class="thumb" src="${esc(r.image)}" loading="lazy" alt="${esc(r.name)}">`:''}
         <div class="rec-info">
           <div class="rec-head">
+            <span class="rank">#${rk}</span>
             <span class="rec-name">${esc(r.name)}</span>
             <span class="badge ${r.source==='xcf'?'xcf':''}">${r.source==='xcf'?'下厨房':'家人投稿'}</span>
           </div>
@@ -454,7 +474,7 @@ function renderResults(){
       </div>
       <div class="edit-box" id="edit-${r.id}" style="display:none"></div>
     </div>`;
-  }).join('');
+  }).join('') + pagerHtml();
 }
 function renderDetailHtml(r){
   const d = r.detail || null;
@@ -496,6 +516,8 @@ function renderDetailHtml(r){
 }
 $('#results').addEventListener('click', async e=>{
   const t = e.target;
+  const pgBtn = t.closest ? t.closest('.pager button') : null;
+  if(pgBtn){ if(pgBtn.disabled) return; doSearch(+pgBtn.dataset.page); window.scrollTo({top:0, behavior:'smooth'}); return; }
   if(t.classList.contains('toggle-detail')){
     const id = +t.dataset.id;
     const box = $('#detail-'+id);

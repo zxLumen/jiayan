@@ -726,6 +726,39 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(st, 401)
 
 
+    def test_9_search_pagination_ranked_full(self):
+        q = urllib.parse.quote("红烧肉")
+        st, d = self.call("GET", f"/api/recipes/search?q={q}&page=1&page_size=1")
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(d["total"], 2)
+        self.assertEqual(len(d["results"]), 1)
+        self.assertEqual(d["page"], 1)
+        self.assertEqual(d["page_size"], 1)
+        self.assertTrue(d["has_more"])
+        first = d["results"][0]
+        self.assertEqual(first["rank"], 1)
+        self.assertEqual(first["app_rank"], 1)
+        self.assertEqual(first["name"], "图文红烧肉")  # App 快照排名在前
+        st, d2 = self.call("GET", f"/api/recipes/search?q={q}&page=2&page_size=1")
+        self.assertEqual(d2["page"], 2)
+        self.assertEqual(d2["results"][0]["rank"], 2)
+        self.assertNotEqual(d2["results"][0]["id"], first["id"])
+        self.assertNotIn("app_rank", d2["results"][0])
+        total = d["total"]
+        st, dl = self.call("GET", f"/api/recipes/search?q={q}&page={total}&page_size=1")
+        self.assertEqual(len(dl["results"]), 1)
+        self.assertFalse(dl["has_more"])
+        # 超范围页：空结果但 total 不变
+        st, dx = self.call("GET", f"/api/recipes/search?q={q}&page={total + 5}&page_size=1")
+        self.assertEqual(dx["results"], [])
+        self.assertEqual(dx["total"], total)
+        # 兼容 limit 参数当作 page_size；后缀归一也支持分页
+        st, d3 = self.call("GET", f"/api/recipes/search?q={q}%E7%9A%84%E5%81%9A%E6%B3%95&limit=1")
+        self.assertEqual(st, 200)
+        self.assertEqual(len(d3["results"]), 1)
+        self.assertEqual(d3["page_size"], 1)
+
+
 import urllib.parse  # noqa: E402
 
 if __name__ == "__main__":
