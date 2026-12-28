@@ -67,11 +67,15 @@ def fetch(url: str, dest_abs: str) -> bool:
 
 
 def main():
+    global JOBS, DONE
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=96)
     ap.add_argument("--watch", action="store_true")
+    ap.add_argument("--jobs", default=JOBS)
+    ap.add_argument("--done", default=DONE)
     args = ap.parse_args()
-    print(f"[img] start workers={args.workers} watch={args.watch}", flush=True)
+    JOBS, DONE = args.jobs, args.done
+    print(f"[img] start workers={args.workers} watch={args.watch} jobs={JOBS}", flush=True)
     offset = 0
     known = set()
     pending = set()

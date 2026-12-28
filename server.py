@@ -33,6 +33,15 @@ FULL_MAP_PATH = os.environ.get(
 FULL_DETAILS_PATH = os.environ.get(
     "JIAYAN_FULL_DETAILS", os.path.join(ROOT, "data", "full", "details.jsonl.gz")
 )
+FRESH_APPSEARCH = os.environ.get(
+    "JIAYAN_FRESH_APPSEARCH", os.path.join(ROOT, "data", "fresh", "appsearch.jsonl.gz")
+)
+FRESH_CATALOG = os.environ.get(
+    "JIAYAN_FRESH_CATALOG", os.path.join(ROOT, "data", "fresh", "catalog.txt")
+)
+FRESH_DETAILS = os.environ.get(
+    "JIAYAN_FRESH_DETAILS", os.path.join(ROOT, "data", "fresh", "details_all.jsonl.gz")
+)
 STATIC_INDEX = os.path.join(ROOT, "static", "index.html")
 STATIC_IMG_DIR = os.path.join(ROOT, "static", "img")
 HOST = os.environ.get("JIAYAN_HOST", "127.0.0.1")
@@ -52,7 +61,8 @@ COUNT_UNITS = [
     "个", "只", "根", "片", "瓣", "块", "条", "颗", "粒", "把", "棵", "头", "枚",
     "张", "朵", "段", "节", "盒", "袋", "瓶", "罐", "听", "包", "杯", "碗", "勺",
     "汤匙", "茶匙", "匙", "滴", "团", "份", "支", "串", "管", "板", "排", "笼",
-    "打", "小把", "大把", "小勺", "大勺", "小碗", "小个", "大个", "小碗", "小撮",
+    "打", "小把", "大把", "小勺", "大勺", "小碗", "小个", "大个", "小撮",
+    "汤勺", "大汤勺", "小汤勺", "大匙", "小匙", "捏", "圈", "株", "撮", "捆",
 ]
 ALL_UNITS = sorted(set(MASS_UNITS) | set(VOLUME_UNITS) | set(COUNT_UNITS),
                    key=len, reverse=True)
@@ -61,10 +71,11 @@ UNIT_PAT = "|".join(re.escape(u) for u in ALL_UNITS)
 CN_NUM_PAT = (
     r"[一二三四五六七八九]百[零一二三四五六七八九十]*"
     r"|[一二三四五六七八九]?十[一二三四五六七八九]?"
+    r"|[一二三四五六七八九]{2}"
     r"|[半几一二三四五六七八九两]"
 )
 NUM_PAT = (
-    r"\d+(?:\.\d+)?\s*[-~到至]\s*\d+(?:\.\d+)?"
+    r"\d+(?:\.\d+)?\s*[-~到至、或]\s*\d+(?:\.\d+)?"
     r"|\d+/\d+"
     r"|\d+(?:\.\d+)?"
     r"|" + CN_NUM_PAT
@@ -90,6 +101,8 @@ def _cn_to_num(s: str) -> float | None:
         return 0.5
     if s == "几":
         return 3.0  # 模糊量：按 3 份估算
+    if len(s) == 2 and s[0] in CN_DIGIT and s[1] in CN_DIGIT:
+        return float(max(CN_DIGIT[s[0]], CN_DIGIT[s[1]]))  # 「三四颗」按上限 4 估
     if "百" in s:
         a, _, b = s.partition("百")
         base = CN_DIGIT.get(a, 1) * 100
@@ -110,7 +123,7 @@ def _cn_to_num(s: str) -> float | None:
 
 def _num_value(tok: str) -> float | None:
     tok = tok.strip()
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)$", tok)
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*[-~到至、或]\s*(\d+(?:\.\d+)?)$", tok)
     if m:
         # 区间取上限：采购宁多勿少
         return float(m.group(2))
@@ -126,6 +139,7 @@ def _clean_name(s: str) -> str:
     s = re.sub(r"\s+", "", s)
     s = s.strip("，,。.;；:：、-—_ 　")
     s = re.sub(r"^(的|新鲜|优质|上好|精选)", "", s)
+    s = re.sub(r"^(左右|上下|以内|以下)", "", s)
     s = s.strip("，,。.;；:：、 ")
     return s
 
@@ -170,6 +184,10 @@ def parse_ingredient(raw: str) -> dict | None:
     if m:
         num_tok, unit, rest = m.group(1), m.group(2), m.group(3)
         qty = _num_value(num_tok)
+        # 「一勺半老抽」→ 1.5 勺
+        if qty is not None and rest.startswith("半") and len(rest) > 1:
+            qty += 0.5
+            rest = rest[1:]
         name = _clean_name(rest)
         if qty is not None and name:
             return _mk_parsed(raw, name, qty, unit, note)
@@ -212,7 +230,7 @@ def _mk_parsed(raw: str, name: str, qty: float, unit: str, note: str) -> dict:
             "qty": qty, "unit": unit, "note": note}
 
 
-_SPLIT_NAME_RE = re.compile(r"[，,、/／＋+&]")
+_SPLIT_NAME_RE = re.compile(r"[，,、/／＋+&\s]+")
 
 # 明显同物异名 -> 统一名（只在汇总层生效，详情页仍显示原文）
 NAME_ALIAS = {
@@ -234,7 +252,11 @@ COMBO_NAMES = {
     "葱姜蒜": ("葱", "姜", "蒜"), "葱姜": ("葱", "姜"),
     "姜蒜": ("姜", "蒜"), "葱蒜": ("葱", "蒜"),
 }
-_PROSE_RE = re.compile(r"(可以|也可|不放|根据|按个人|随意|视情况|喜欢|看个人)")
+_PROSE_RE = re.compile(
+    r"(可以|也可|不放|根据|按个人|随意|视情况|喜欢|看个人|配方|以下|以上|tips|好好看|"
+    r"答应我|看最后|见最后|如果|或者|点缀|不需要|准备|说明|备注|适量|少许|少量|若干|步骤|"
+    r"酌情|按需|用量)")
+_JUNK_CHARS_RE = re.compile(r"[#👇🍵🥔🧸ྀི❗️‼️~～]")
 
 
 def _split_ingredient_name(name: str) -> list[str]:
@@ -242,7 +264,8 @@ def _split_ingredient_name(name: str) -> list[str]:
     out = []
     for piece in _SPLIT_NAME_RE.split(name or ""):
         piece = re.sub(r"(各|等|类)$", "", piece.strip()).strip()
-        if not piece or _PROSE_RE.search(piece):
+        if (not piece or len(piece) > 12 or _PROSE_RE.search(piece)
+                or _JUNK_CHARS_RE.search(piece)):
             continue
         for one in COMBO_NAMES.get(piece, (piece,)):
             one = _canonical_name(one)
@@ -446,6 +469,10 @@ CREATE TABLE IF NOT EXISTS shopping_checks (
   PRIMARY KEY (event_id, item_key)
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS app_search (
+  q TEXT PRIMARY KEY,
+  ids TEXT NOT NULL
+);
 """
 
 
@@ -625,28 +652,153 @@ def import_full_details(conn: sqlite3.Connection, map_path: str, details_path: s
     return n_ok
 
 
+def _open_text(path: str):
+    return gzip.open(path, "rt", encoding="utf-8") if path.endswith(".gz") else \
+        open(path, encoding="utf-8")
+
+
+def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_path=None,
+                         details_path=None, force: bool = False) -> int:
+    """用一次性抓取的「下厨房 App 搜索快照 + 详情」重建离线菜谱目录（一个下厨房菜谱一条）。
+
+    - recipes: 清掉旧的下厨房行，按 catalog 重建（保留 source='local' 家人投稿）
+    - event_dishes: 按 xcf_id 迁移引用，家宴菜单不丢
+    - app_search: 查询词 → 下厨房 App 搜索前 20 名（已过滤为目录内 id，保持原顺序）
+    运行期家宴只查这张本地表，绝不调用线上接口。
+    """
+    appsearch_path = appsearch_path or FRESH_APPSEARCH
+    catalog_path = catalog_path or FRESH_CATALOG
+    details_path = details_path or FRESH_DETAILS
+    if not (appsearch_path and catalog_path and details_path and
+            os.path.exists(appsearch_path) and os.path.exists(catalog_path) and
+            os.path.exists(details_path)):
+        return 0
+    if not force:
+        row = conn.execute("SELECT v FROM meta WHERE k='fresh_catalog_v1'").fetchone()
+        if row and row["v"] == "1":
+            return 0
+    t0 = time.time()
+    details = {}
+    with _open_text(details_path) as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+                details[str(r["id"])] = r
+            except Exception:
+                continue
+    with open(catalog_path, encoding="utf-8") as f:
+        catalog = [l.strip() for l in f if l.strip()]
+    catalog = [cid for cid in dict.fromkeys(catalog) if cid in details]
+    refs_rows = conn.execute(
+        "SELECT d.event_id, d.recipe_id old_recipe_id, r.xcf_id, d.servings,"
+        " d.added_by, d.created_at FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
+        " WHERE r.source='xcf'").fetchall()
+    keep_old = {r["old_recipe_id"] for r in refs_rows
+                if (not r["xcf_id"]) or (r["xcf_id"] not in details)}
+    refs = [r for r in refs_rows if r["old_recipe_id"] not in keep_old]
+    adapted = []
+    for r in conn.execute(
+            "SELECT l.id local_id, o.xcf_id old_xcf FROM recipes l"
+            " JOIN recipes o ON o.id=l.adapted_from WHERE l.adapted_from IS NOT NULL"):
+        adapted.append((r["local_id"], r["old_xcf"]))
+    if keep_old:
+        ph = ",".join("?" * len(keep_old))
+        args = list(keep_old)
+        conn.execute(f"DELETE FROM event_dishes WHERE recipe_id IN"
+                     f" (SELECT id FROM recipes WHERE source='xcf' AND id NOT IN ({ph}))", args)
+        conn.execute(f"DELETE FROM recipes WHERE source='xcf' AND id NOT IN ({ph})", args)
+    else:
+        conn.execute("DELETE FROM event_dishes WHERE recipe_id IN"
+                     " (SELECT id FROM recipes WHERE source='xcf')")
+        conn.execute("DELETE FROM recipes WHERE source='xcf'")
+    now = _now()
+    for cid in catalog:
+        rec = details[cid]
+        cats = rec.get("categories") or []
+        dish = str(cats[0]) if cats else ""
+        ings = rec.get("ingredients") or []
+        steps = rec.get("steps") or []
+        blob = " ".join([rec.get("name", ""), dish, rec.get("author") or "",
+                         rec.get("desc") or "", " ".join(ings), " ".join(steps),
+                         " ".join(rec.get("labels") or [])]).lower()[:6000]
+        conn.execute(
+            "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+            "search_blob,created_at,xcf_id,image,detail_json,adapted_from)"
+            " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (rec.get("name", ""), dish, (rec.get("desc") or "")[:2000],
+             (rec.get("author") or "")[:40],
+             json.dumps(ings, ensure_ascii=False), json.dumps(steps, ensure_ascii=False),
+             blob, now, cid, rec.get("cover") or "", json.dumps(rec, ensure_ascii=False)))
+    id_map = {r["xcf_id"]: r["id"] for r in conn.execute(
+        "SELECT id, xcf_id FROM recipes WHERE source='xcf' AND xcf_id IS NOT NULL")}
+    for r in refs:
+        nid = id_map[r["xcf_id"]]
+        conn.execute(
+            "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
+            " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+            " servings=excluded.servings, added_by=excluded.added_by",
+            (r["event_id"], nid, r["servings"], r["added_by"], r["created_at"]))
+    for local_id, old_xcf in adapted:
+        conn.execute("UPDATE recipes SET adapted_from=? WHERE id=?",
+                     (id_map.get(old_xcf), local_id))
+    conn.execute("DELETE FROM app_search")
+    nq = 0
+    with _open_text(appsearch_path) as f:
+        for line in f:
+            try:
+                m = json.loads(line)
+            except Exception:
+                continue
+            q = (m.get("q") or "").strip()
+            if not q:
+                continue
+            ids = [id_map[c] for c in m.get("ids") or [] if c in id_map]
+            if not ids:
+                continue
+            conn.execute("INSERT OR REPLACE INTO app_search(q, ids) VALUES(?, ?)",
+                         (q, json.dumps(ids)))
+            nq += 1
+    conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_v1','1')")
+    conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_stats',?)",
+                 (json.dumps({"catalog": len(catalog), "queries": nq,
+                              "event_dishes_migrated": len(refs),
+                              "ts": int(time.time())}),))
+    conn.commit()
+    _invalidate_cache()
+    print(f"[jiayan] fresh catalog imported: dishes={len(catalog)} queries={nq} "
+          f"event_dishes_migrated={len(refs)} kept_old={len(keep_old)} "
+          f"in {time.time()-t0:.2f}s", flush=True)
+    return len(catalog)
+
+
 def init_db():
-    first = not os.path.exists(DB_PATH)
     conn = connect()
     conn.executescript(SCHEMA)
     _migrate(conn)
-    cur = conn.execute("SELECT COUNT(*) c FROM recipes WHERE source='xcf'")
-    have = cur.fetchone()["c"]
-    if have == 0 and os.path.exists(CORPUS_PATH):
-        t0 = time.time()
-        n = import_corpus(conn, CORPUS_PATH)
-        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('corpus_imported',?)", (str(n),))
-        print(f"[jiayan] imported {n} xiachufang recipes in {time.time()-t0:.2f}s", flush=True)
-    full_available = bool(FULL_MAP_PATH and FULL_DETAILS_PATH and
-                          os.path.exists(FULL_MAP_PATH) and os.path.exists(FULL_DETAILS_PATH))
-    if full_available:
-        import_full_details(conn, FULL_MAP_PATH, FULL_DETAILS_PATH)
-    elif os.path.exists(ENRICHED_PATH):
-        t0 = time.time()
-        ne = import_enriched(conn, ENRICHED_PATH)
-        if ne:
-            print(f"[jiayan] imported {ne} enriched xiachufang recipes (images+detail)"
-                  f" in {time.time()-t0:.2f}s", flush=True)
+    fresh_available = bool(
+        FRESH_APPSEARCH and FRESH_CATALOG and FRESH_DETAILS and
+        os.path.exists(FRESH_APPSEARCH) and os.path.exists(FRESH_CATALOG) and
+        os.path.exists(FRESH_DETAILS))
+    if fresh_available:
+        import_fresh_catalog(conn)
+    else:
+        cur = conn.execute("SELECT COUNT(*) c FROM recipes WHERE source='xcf'")
+        have = cur.fetchone()["c"]
+        if have == 0 and os.path.exists(CORPUS_PATH):
+            t0 = time.time()
+            n = import_corpus(conn, CORPUS_PATH)
+            conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('corpus_imported',?)", (str(n),))
+            print(f"[jiayan] imported {n} xiachufang recipes in {time.time()-t0:.2f}s", flush=True)
+        full_available = bool(FULL_MAP_PATH and FULL_DETAILS_PATH and
+                              os.path.exists(FULL_MAP_PATH) and os.path.exists(FULL_DETAILS_PATH))
+        if full_available:
+            import_full_details(conn, FULL_MAP_PATH, FULL_DETAILS_PATH)
+        elif os.path.exists(ENRICHED_PATH):
+            t0 = time.time()
+            ne = import_enriched(conn, ENRICHED_PATH)
+            if ne:
+                print(f"[jiayan] imported {ne} enriched xiachufang recipes (images+detail)"
+                      f" in {time.time()-t0:.2f}s", flush=True)
     conn.execute("SELECT COUNT(*) c FROM events")
     if conn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 0:
         conn.execute("INSERT INTO events(name,date,created_at) VALUES(?,?,?)",
@@ -729,10 +881,105 @@ def _invalidate_cache():
     _enriched_cache = None
 
 
+_QUERY_SUFFIX_RE = re.compile(r"(的做法|怎么做|做法|菜谱|教程|大全|家常做法)$")
+
+
+def _query_variants(q: str) -> list[str]:
+    raw = (q or "").strip()
+    out = []
+
+    def add(x):
+        x = (x or "").strip()
+        if x and x not in out:
+            out.append(x)
+
+    add(raw)
+    add(re.sub(r"\s+", "", raw))
+    for base in list(out):
+        add(_QUERY_SUFFIX_RE.sub("", base))
+    return out[:6]
+
+
+def _app_search_ids(conn, q: str):
+    for v in _query_variants(q):
+        row = conn.execute("SELECT ids FROM app_search WHERE q=?", (v,)).fetchone()
+        if row:
+            try:
+                ids = json.loads(row["ids"])
+            except Exception:
+                ids = []
+            if ids:
+                return ids
+    return None
+
+
+def _hydrate_results(conn, ids: list, limit: int) -> list[dict]:
+    ids = ids[:limit]
+    if not ids:
+        return []
+    ph = ",".join("?" * len(ids))
+    rows = conn.execute(f"SELECT * FROM recipes WHERE id IN ({ph})", ids).fetchall()
+    by_id = {r["id"]: r for r in rows}
+    out = []
+    for rank, rid in enumerate(ids):
+        r = by_id.get(rid)
+        if r is None:
+            continue
+        b = _row_recipe_brief(r)
+        out.append({
+            "id": r["id"], "source": r["source"], "name": r["name"],
+            "dish": r["dish"] or "", "author": r["author"] or "",
+            "ingredients_preview": b["ingredients"][:5], "steps_count": len(b["steps"]),
+            "score": round(max(1.0, 100 - rank * 2), 1), "app_rank": rank + 1,
+            **_search_meta(r),
+        })
+    return out
+
+
 def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
     q = (q or "").strip()[:40]
     limit = max(1, min(limit, MAX_LIMIT))
-    cols = "id, source, name, dish, author, search_blob, image, detail_json"
+    if not q:
+        out, seen = [], set()
+        for nm in SAMPLE_NAMES:
+            ids = _app_search_ids(conn, nm) or []
+            if not ids:
+                r = conn.execute(
+                    "SELECT * FROM recipes WHERE name=?"
+                    " ORDER BY (detail_json IS NOT NULL) DESC, source='local' DESC, id ASC LIMIT 1",
+                    (nm,)).fetchone()
+                if r:
+                    ids = [r["id"]]
+            for rid in ids[:1]:
+                if rid not in seen:
+                    seen.add(rid)
+                    out.extend(_hydrate_results(conn, [rid], 1))
+            if len(out) >= 12:
+                break
+        if len(out) < 12:
+            for r in conn.execute(
+                    "SELECT id FROM recipes WHERE detail_json IS NOT NULL"
+                    " ORDER BY (source='local') DESC, id DESC LIMIT 30").fetchall():
+                if r["id"] not in seen:
+                    seen.add(r["id"])
+                    out.extend(_hydrate_results(conn, [r["id"]], 1))
+                if len(out) >= 12:
+                    break
+        return out[:12]
+
+    # 1) 下厨房 App 搜索快照（一次性抓取、离线保存；运行期不联网）
+    ids = _app_search_ids(conn, q)
+    if ids:
+        res = _hydrate_results(conn, ids, limit)
+        if res:
+            return res
+    # 2) 本地全文兜底（离线目录 + 家人投稿）
+    return _search_local_fallback(conn, q, limit)
+
+
+def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
+    q = (q or "").strip()[:40]
+    limit = max(1, min(limit, MAX_LIMIT))
     if not q:
         out, seen = [], set()
         for nm in SAMPLE_NAMES:
@@ -1050,9 +1297,11 @@ class Handler(BaseHTTPRequestHandler):
                 nx = conn.execute("SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
                 ne = conn.execute(
                     "SELECT COUNT(*) c FROM recipes WHERE detail_json IS NOT NULL").fetchone()["c"]
+                nq = conn.execute("SELECT COUNT(*) c FROM app_search").fetchone()["c"]
                 conn.close()
                 return self._json(200, {"ok": True, "version": VERSION, "recipes": n,
-                                        "xcf_recipes": nx, "enriched_recipes": ne})
+                                        "xcf_recipes": nx, "enriched_recipes": ne,
+                                        "app_search_queries": nq})
             if method == "GET" and path == "/api/state":
                 conn = connect()
                 eid = _int((qs.get("event_id") or [None])[0])

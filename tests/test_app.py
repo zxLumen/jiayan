@@ -18,6 +18,9 @@ os.environ["JIAYAN_CORPUS"] = os.path.join(TMP, "none.jsonl.gz")
 os.environ["JIAYAN_ENRICHED"] = os.path.join(TMP, "none_enriched.jsonl.gz")
 os.environ["JIAYAN_FULL_MAP"] = os.path.join(TMP, "none_map.jsonl")
 os.environ["JIAYAN_FULL_DETAILS"] = os.path.join(TMP, "none_details.jsonl")
+os.environ["JIAYAN_FRESH_APPSEARCH"] = os.path.join(TMP, "none_appsearch.jsonl.gz")
+os.environ["JIAYAN_FRESH_CATALOG"] = os.path.join(TMP, "none_catalog.txt")
+os.environ["JIAYAN_FRESH_DETAILS"] = os.path.join(TMP, "none_fresh_details.jsonl.gz")
 os.environ["JIAYAN_PORT"] = "0"
 import server as J  # noqa: E402
 
@@ -88,6 +91,11 @@ class ParseTest(unittest.TestCase):
             self.assertEqual((r["name"], r["basis"], r["qty"]), (name, "qual", None), raw)
         # 八角 不是「八」+ 单位；不被误拆
         self.assertEqual(self.p("八角").get("name"), "八角")
+        # 「1克左右盐」「2汤勺啤酒」这类写法
+        r = self.p("1克左右盐")
+        self.assertEqual((r["name"], r["basis"], r["qty"]), ("盐", "mass", 1.0))
+        r = self.p("2汤勺啤酒")
+        self.assertEqual((r["name"], r["basis"], r["qty"]), ("啤酒", "u:汤勺", 2.0))
 
     def test_classify(self):
         self.assertEqual(J.classify("五花肉"), "肉蛋")
@@ -377,6 +385,73 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(st, 404)
         finally:
             J.STATIC_IMG_DIR = old
+
+
+    def test_6_fresh_catalog_migration_and_app_search(self):
+        d = tempfile.mkdtemp(prefix="jiayan-fresh-")
+
+        def rec(i, name, author, score, cooked):
+            return {"id": i, "name": name, "desc": name + " 描述", "author": author,
+                    "author_avatar": "", "cover": f"/img/xcf/{i}/cover.webp",
+                    "ingredients": ["500克五花肉", "2个鸡蛋"],
+                    "ingredients_detail": [{"name": "五花肉", "amount": "500克"},
+                                           {"name": "鸡蛋", "amount": "2个"}],
+                    "steps": ["切块", "炖 40 分钟"], "step_images": ["", ""], "tips": "",
+                    "score": score, "stats": {"cooked": cooked}, "difficulty": "",
+                    "duration": "", "published_at": "2026-01-01", "categories": ["家常菜"],
+                    "labels": [], "url": f"https://www.xiachufang.com/recipe/{i}/"}
+
+        details_path = os.path.join(d, "details.jsonl")
+        with open(details_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps(rec("900001", "图文红烧肉", "作者A", "8.9", "100"),
+                               ensure_ascii=False) + "\n")
+            f.write(json.dumps(rec("900002", "新版可乐鸡翅", "作者B", "9.1", "200"),
+                               ensure_ascii=False) + "\n")
+        catalog_path = os.path.join(d, "catalog.txt")
+        with open(catalog_path, "w", encoding="utf-8") as f:
+            f.write("900001\n900002\n")
+        appsearch_path = os.path.join(d, "appsearch.jsonl")
+        with open(appsearch_path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"q": "可乐鸡翅", "ids": ["900002", "900099"]},
+                               ensure_ascii=False) + "\n")
+            f.write(json.dumps({"q": "红烧肉", "ids": ["900001"]}, ensure_ascii=False) + "\n")
+
+        conn = J.connect()
+        old = conn.execute("SELECT id FROM recipes WHERE xcf_id='900001'").fetchone()
+        self.assertIsNotNone(old)
+        st, state = self.call("GET", "/api/state")
+        eid = state["event"]["id"]
+        st, _ = self.call("POST", f"/api/events/{eid}/dishes",
+                          {"recipe_id": old["id"], "servings": 2, "added_by": "测试"})
+        self.assertEqual(st, 200)
+
+        n = J.import_fresh_catalog(conn, appsearch_path=appsearch_path, catalog_path=catalog_path,
+                                   details_path=details_path, force=True)
+        self.assertEqual(n, 2)
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"], 2)
+        new_row = conn.execute("SELECT id FROM recipes WHERE xcf_id='900001'").fetchone()
+        self.assertNotEqual(new_row["id"], old["id"])
+        loc = conn.execute(
+            "SELECT * FROM recipes WHERE source='local' AND name='我家少油红烧肉'").fetchone()
+        self.assertEqual(loc["adapted_from"], new_row["id"])
+        dish = conn.execute("SELECT * FROM event_dishes WHERE event_id=? AND recipe_id=?",
+                            (eid, new_row["id"])).fetchone()
+        self.assertIsNotNone(dish)
+        self.assertEqual(dish["servings"], 2)
+
+        res = J.search_recipes(conn, "可乐鸡翅", 20)
+        self.assertEqual([r["name"] for r in res], ["新版可乐鸡翅"])
+        res2 = J.search_recipes(conn, "可乐鸡翅的做法", 20)
+        self.assertEqual([r["name"] for r in res2], ["新版可乐鸡翅"])
+        res3 = J.search_recipes(conn, "五花肉", 20)
+        self.assertGreaterEqual(len(res3), 2)
+        st, h = self.call("GET", "/healthz")
+        self.assertEqual(h["app_search_queries"], 2)
+        self.assertEqual(J.import_fresh_catalog(conn, appsearch_path=appsearch_path,
+                                                catalog_path=catalog_path,
+                                                details_path=details_path), 0)
+        conn.close()
 
 
 import urllib.parse  # noqa: E402

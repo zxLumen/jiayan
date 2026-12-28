@@ -11,3 +11,6 @@ data/full/*.gz.tmp
 data/full/*_DONE
 data/full/DONE
 backups/
+data/fresh/*.jsonl
+data/fresh/*_DONE
+data/fresh/need_details.txt

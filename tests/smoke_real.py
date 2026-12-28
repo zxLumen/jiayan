@@ -41,8 +41,8 @@ def main():
             raise SystemExit("server failed to start")
         boot = time.time() - t0
         print(f"health: {h} boot={boot:.2f}s")
-        assert h["recipes"] == 23004 and h["xcf_recipes"] == 23004 and \
-            h["enriched_recipes"] >= 23000, h
+        assert h["recipes"] == h["xcf_recipes"] == h["enriched_recipes"] and \
+            h["recipes"] >= 9000 and h["app_search_queries"] >= 2000, h
 
         # 1) 搜索（含空查询推荐）
         st, home = call("GET", "/api/recipes/search?q=")
