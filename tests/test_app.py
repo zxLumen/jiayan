@@ -612,6 +612,16 @@ class ApiTest(unittest.TestCase):
                                      {"recipe_id": cat["id"], "servings": 1}, uid=uid_b)
         self.assertEqual(st, 200)
         self.assertEqual(added["dishes"][0]["added_by"], "B家人")
+        # 已加入的成员/创建人再次点邀请链接加入（改昵称）不应报错、角色不变
+        st, rejoined, _ = self.raw_call("POST", "/api/join",
+                                        {"token": token, "nickname": "A主人"}, uid=self.uid)
+        self.assertEqual(st, 200, rejoined)
+        self.assertEqual(rejoined["event"]["role"], "owner")
+        self.assertEqual(rejoined["event"]["nickname"], "A主人")
+        st, rejoined_b, _ = self.raw_call("POST", "/api/join",
+                                          {"token": token, "nickname": "B家人"}, uid=uid_b)
+        self.assertEqual(st, 200)
+        self.assertEqual(rejoined_b["event"]["role"], "member")
         # 成员不能重置邀请链接；owner 可以，旧链接失效
         st, _, _ = self.raw_call("POST", f"/api/events/{eid_new}/invite/rotate", {}, uid=uid_b)
         self.assertEqual(st, 403)

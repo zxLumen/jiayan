@@ -464,9 +464,12 @@ def aggregate_dishes(dishes: list[dict]) -> dict:
 # 数据库
 # ---------------------------------------------------------------------------
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    # 自动提交：单条写立即落盘，异常时绝不会留下长期未提交事务把整个库锁死
+    conn.isolation_level = None
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -1959,6 +1962,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(404, "邀请链接无效或已失效")
                 existing = get_member(conn, ev["id"], uid)
                 if existing:
+                    role = existing["role"]
                     conn.execute("UPDATE event_members SET nickname=? WHERE event_id=? AND uid=?",
                                  (nickname, ev["id"], uid))
                 else:
