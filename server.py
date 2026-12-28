@@ -876,9 +876,13 @@ def _all_rows(conn: sqlite3.Connection) -> list[dict]:
     return _enriched_cache
 
 
+_app_keys_cache = None
+
+
 def _invalidate_cache():
-    global _enriched_cache
+    global _enriched_cache, _app_keys_cache
     _enriched_cache = None
+    _app_keys_cache = None
 
 
 _QUERY_SUFFIX_RE = re.compile(r"(的做法|怎么做|做法|菜谱|教程|大全|家常做法)$")
@@ -900,16 +904,69 @@ def _query_variants(q: str) -> list[str]:
     return out[:6]
 
 
-def _app_search_ids(conn, q: str):
-    for v in _query_variants(q):
-        row = conn.execute("SELECT ids FROM app_search WHERE q=?", (v,)).fetchone()
-        if row:
+def _bigrams(s: str) -> list[str]:
+    return [s[i:i + 2] for i in range(len(s) - 1)] if len(s) >= 2 else []
+
+
+def _norm_q(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "")).lower()
+
+
+def _is_subseq(shorter: str, longer: str) -> bool:
+    it = iter(longer)
+    return all(ch in it for ch in shorter)
+
+
+def _app_keys(conn):
+    """把 app_search 全部查询词载入内存（约 2.2k 条），支持精确 + 近似匹配。"""
+    global _app_keys_cache
+    if _app_keys_cache is None:
+        exact, norm_exact, items = {}, {}, []
+        for r in conn.execute("SELECT q, ids FROM app_search").fetchall():
             try:
-                ids = json.loads(row["ids"])
+                ids = json.loads(r["ids"])
             except Exception:
-                ids = []
-            if ids:
-                return ids
+                continue
+            if not ids:
+                continue
+            q0 = r["q"]
+            nk = _norm_q(q0)
+            exact[q0] = ids
+            norm_exact[nk] = ids
+            items.append((nk, ids))
+        _app_keys_cache = {"exact": exact, "norm": norm_exact, "items": items}
+    return _app_keys_cache
+
+
+def _app_search_ids(conn, q: str):
+    cache = _app_keys(conn)
+    variants = _query_variants(q)
+    for v in variants:
+        if v in cache["exact"]:
+            return cache["exact"][v]
+    for v in variants:
+        nv = _norm_q(v)
+        if nv in cache["norm"]:
+            return cache["norm"][nv]
+    # 近似：查询词与已抓查询词只差 1–2 个字（如「西红柿炒蛋」≈「西红柿炒鸡蛋」）
+    for v in variants:
+        nv = _norm_q(v)
+        if len(nv) < 3:
+            continue
+        best = None
+        for nk, ids in cache["items"]:
+            gap = None
+            if len(nv) <= len(nk) and _is_subseq(nv, nk):
+                gap = len(nk) - len(nv)
+            elif len(nk) >= 4 and len(nk) <= len(nv) and _is_subseq(nk, nv):
+                # 用户多打了一两个字（如「家常可乐鸡翅」）：只认 4 字以上的已知词，避免「土豆牛肋条」被短词「土豆条」抢走
+                gap = len(nv) - len(nk)
+            if gap is not None and gap <= 2:
+                cand = (gap, -len(nk))
+                if best is None or cand < best[0]:
+                    best = (cand, ids)
+        if best is not None:
+            return best[1]
     return None
 
 
@@ -1018,26 +1075,46 @@ def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20) ->
         return items
 
     tokens = [t.lower() for t in q.split() if t.strip()][:5]
-    scored = []
     qlow = q.lower()
+    qlow_ns = re.sub(r"\s+", "", qlow)
+    token_info = [(t, _bigrams(t)) for t in tokens]
+    scored = []
     for r in _all_rows(conn):
         blob = r["search_blob"] or ""
-        if not all(t in blob for t in tokens):
-            continue
         name = (r["name"] or "").lower()
         dish = (r["dish"] or "").lower()
-        score = 0
-        for t in tokens:
-            if t in name:
-                score += 60
-            if name == qlow:
-                score += 40
-            if name.startswith(qlow):
-                score += 12
-            if t in dish:
-                score += 25
+        score = 0.0
+        ok = True
+        any_hit = False
+        for t, bgs in token_info:
             if t in blob:
+                any_hit = True
+                if t in name:
+                    score += 60
+                if name == qlow or name == qlow_ns:
+                    score += 40
+                if name.startswith(qlow_ns):
+                    score += 12
+                if t in dish:
+                    score += 25
                 score += 4
+            else:
+                # 容错：按二字片段匹配（「土豆牛肋条」≈「土豆炖牛肋条」）
+                if not bgs:
+                    ok = False
+                    break
+                hit = sum(1 for bg in bgs if bg in blob)
+                if hit / len(bgs) < 0.5 or (len(t) >= 4 and hit < 2):
+                    ok = False
+                    break
+                any_hit = True
+                nratio = sum(1 for bg in bgs if bg in name) / len(bgs)
+                dratio = sum(1 for bg in bgs if bg in dish) / len(bgs)
+                score += nratio * 50 + (hit / len(bgs)) * 8 + dratio * 15
+                if nratio >= 0.75:
+                    score += 10
+        if not ok or not any_hit:
+            continue
         if r["source"] == "local":
             score += 6
         if r["detail_json"]:

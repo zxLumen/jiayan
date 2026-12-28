@@ -446,6 +446,17 @@ class ApiTest(unittest.TestCase):
         self.assertEqual([r["name"] for r in res2], ["新版可乐鸡翅"])
         res3 = J.search_recipes(conn, "五花肉", 20)
         self.assertGreaterEqual(len(res3), 2)
+        # 检索容错：app_search 词近似（差 1-2 字）也能命中
+        id_900002 = conn.execute(
+            "SELECT id FROM recipes WHERE xcf_id='900002'").fetchone()["id"]
+        conn.execute("INSERT OR REPLACE INTO app_search(q, ids) VALUES(?, ?)",
+                     ("西红柿炒鸡蛋", json.dumps([id_900002])))
+        J._invalidate_cache()
+        res4 = J.search_recipes(conn, "西红柿炒蛋", 20)
+        self.assertEqual([r["name"] for r in res4], ["新版可乐鸡翅"])
+        # 本地全文容错：缺字/多字也能按二字片段命中（图文烧肉 → 图文红烧肉）
+        res5 = J.search_recipes(conn, "图文烧肉", 20)
+        self.assertTrue(any(r["name"] == "图文红烧肉" for r in res5), res5)
         st, h = self.call("GET", "/healthz")
         self.assertEqual(h["app_search_queries"], 2)
         self.assertEqual(J.import_fresh_catalog(conn, appsearch_path=appsearch_path,
