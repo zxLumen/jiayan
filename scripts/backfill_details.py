@@ -43,8 +43,9 @@ def main():
     ap.add_argument("--workers", type=int, default=12)
     args = ap.parse_args()
     os.makedirs(BACKFILL_DIR, exist_ok=True)
-    conn = sqlite3.connect(DB, timeout=30)
+    conn = sqlite3.connect(DB, timeout=30, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.isolation_level = None
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
     pending = [r["xcf_id"] for r in conn.execute(
