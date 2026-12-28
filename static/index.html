@@ -420,6 +420,8 @@ function pagerHtml(){
     <button class="btn" data-page="${state.searchPage - 1}" ${state.searchPage <= 1 ? 'disabled' : ''}>上一页</button>
     <span class="stat">第 ${state.searchPage} / ${pages} 页 · 共 ${total} 条</span>
     <button class="btn" data-page="${state.searchPage + 1}" ${!state.searchHasMore ? 'disabled' : ''}>下一页</button>
+    <span class="stat">跳至 <input id="pgJump" type="number" min="1" max="${pages}" value="${state.searchPage}" style="width:56px;padding:3px 5px;text-align:center"> 页</span>
+    <button class="btn" id="pgGo">跳转</button>
   </div>`;
 }
 async function doSearch(page){
@@ -442,7 +444,7 @@ function renderResults(){
   if(!list.length){ $('#results').innerHTML = '<div class="empty">没搜到，换个关键词试试（如：红烧肉、土豆、鸡蛋）</div>'; return; }
   const base = (state.searchPage - 1) * state.searchPageSize;
   const q = state.searchQ || '';
-  const head = q && state.searchTotal ? `<div class="hint" style="margin:2px 0 4px">共 ${state.searchTotal} 条 · 第 ${state.searchPage} / ${Math.max(1, Math.ceil(state.searchTotal / state.searchPageSize))} 页（按排名）</div>` : '';
+  const head = state.searchTotal ? `<div class="hint" style="margin:2px 0 4px">${q ? '' : '全部菜谱 · '}共 ${state.searchTotal} 条 · 第 ${state.searchPage} / ${Math.max(1, Math.ceil(state.searchTotal / state.searchPageSize))} 页（按排名）</div>` : '';
   $('#results').innerHTML = head + list.map((r, i)=>{
     const added = inEvent(r.id);
     const meta = [];
@@ -516,6 +518,12 @@ function renderDetailHtml(r){
 }
 $('#results').addEventListener('click', async e=>{
   const t = e.target;
+  if(t.id === 'pgGo'){
+    const inp = $('#pgJump'); if(!inp) return;
+    const maxp = Math.max(1, Math.ceil((state.searchTotal||0)/(state.searchPageSize||20)));
+    const p = Math.min(maxp, Math.max(1, parseInt(inp.value,10) || 1));
+    doSearch(p); window.scrollTo({top:0, behavior:'smooth'}); return;
+  }
   const pgBtn = t.closest ? t.closest('.pager button') : null;
   if(pgBtn){ if(pgBtn.disabled) return; doSearch(+pgBtn.dataset.page); window.scrollTo({top:0, behavior:'smooth'}); return; }
   if(t.classList.contains('toggle-detail')){

@@ -55,9 +55,11 @@ def main():
             h["recipes"] >= 9000 and h["app_search_queries"] >= 2000, h
 
         # 1) 搜索（含空查询推荐）
-        st, home = call("GET", "/api/recipes/search?q=")
-        assert st == 200 and len(home["results"]) == 12, home
-        print("default recommendations:", [x["name"] for x in home["results"]][:6])
+        st, home = call("GET", "/api/recipes/search?q=&page=1&page_size=20")
+        assert st == 200 and len(home["results"]) == 20 and home["total"] >= 9000 \
+            and home["has_more"], home
+        print("default browse:", home["total"], "items, page1:",
+              [x["name"][:12] for x in home["results"][:4]])
         queries = ["红烧肉", "番茄炒蛋", "可乐鸡翅", "清蒸鲈鱼", "糖醋排骨", "麻婆豆腐",
                    "宫保鸡丁", "酸辣土豆丝", "蒜蓉西兰花", "紫菜蛋花汤", "五花肉", "鸡翅"]
         lat = []

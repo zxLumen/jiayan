@@ -727,6 +727,21 @@ class ApiTest(unittest.TestCase):
 
 
     def test_9_search_pagination_ranked_full(self):
+        # 没搜索词：直接分页浏览全量目录
+        st, b1 = self.call("GET", "/api/recipes/search?q=&page=1&page_size=1")
+        self.assertEqual(st, 200)
+        self.assertEqual(b1["total"], 2)
+        self.assertEqual(len(b1["results"]), 1)
+        self.assertTrue(b1["has_more"])
+        self.assertEqual(b1["results"][0]["rank"], 1)
+        st, b2 = self.call("GET", "/api/recipes/search?q=&page=2&page_size=1")
+        self.assertEqual(b2["total"], 2)
+        self.assertFalse(b2["has_more"])
+        self.assertEqual(b2["results"][0]["rank"], 2)
+        self.assertNotEqual(b2["results"][0]["id"], b1["results"][0]["id"])
+        st, b0 = self.call("GET", "/api/recipes/search?q=&page=3&page_size=1")
+        self.assertEqual(b0["results"], [])
+        self.assertEqual(b0["total"], 2)
         q = urllib.parse.quote("红烧肉")
         st, d = self.call("GET", f"/api/recipes/search?q={q}&page=1&page_size=1")
         self.assertEqual(st, 200)

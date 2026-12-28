@@ -819,81 +819,86 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
     with open(catalog_path, encoding="utf-8") as f:
         catalog = [l.strip() for l in f if l.strip()]
     catalog = [cid for cid in dict.fromkeys(catalog) if cid in details]
-    refs_rows = conn.execute(
-        "SELECT d.event_id, d.recipe_id old_recipe_id, r.xcf_id, d.servings,"
-        " d.added_by, d.created_at FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
-        " WHERE r.source='xcf'").fetchall()
-    keep_old = {r["old_recipe_id"] for r in refs_rows
-                if (not r["xcf_id"]) or (r["xcf_id"] not in details)}
-    refs = [r for r in refs_rows if r["old_recipe_id"] not in keep_old]
-    adapted = []
-    for r in conn.execute(
-            "SELECT l.id local_id, o.xcf_id old_xcf FROM recipes l"
-            " JOIN recipes o ON o.id=l.adapted_from WHERE l.adapted_from IS NOT NULL"):
-        adapted.append((r["local_id"], r["old_xcf"]))
-    if keep_old:
-        ph = ",".join("?" * len(keep_old))
-        args = list(keep_old)
-        conn.execute(f"DELETE FROM event_dishes WHERE recipe_id IN"
-                     f" (SELECT id FROM recipes WHERE source='xcf' AND id NOT IN ({ph}))", args)
-        conn.execute(f"DELETE FROM recipes WHERE source='xcf' AND id NOT IN ({ph})", args)
-    else:
-        conn.execute("DELETE FROM event_dishes WHERE recipe_id IN"
-                     " (SELECT id FROM recipes WHERE source='xcf')")
-        conn.execute("DELETE FROM recipes WHERE source='xcf'")
-    now = _now()
-    for cid in catalog:
-        rec = details[cid]
-        cats = rec.get("categories") or []
-        dish = str(cats[0]) if cats else ""
-        ings = rec.get("ingredients") or []
-        steps = rec.get("steps") or []
-        blob = " ".join([rec.get("name", ""), dish, rec.get("author") or "",
-                         rec.get("desc") or "", " ".join(ings), " ".join(steps),
-                         " ".join(rec.get("labels") or [])]).lower()[:6000]
-        conn.execute(
-            "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
-            "search_blob,created_at,xcf_id,image,detail_json,adapted_from)"
-            " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?,NULL)",
-            (rec.get("name", ""), dish, (rec.get("desc") or "")[:2000],
-             (rec.get("author") or "")[:40],
-             json.dumps(ings, ensure_ascii=False), json.dumps(steps, ensure_ascii=False),
-             blob, now, cid, rec.get("cover") or "", json.dumps(rec, ensure_ascii=False)))
-    id_map = {r["xcf_id"]: r["id"] for r in conn.execute(
-        "SELECT id, xcf_id FROM recipes WHERE source='xcf' AND xcf_id IS NOT NULL")}
-    for r in refs:
-        nid = id_map[r["xcf_id"]]
-        conn.execute(
-            "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
-            " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
-            " servings=excluded.servings, added_by=excluded.added_by",
-            (r["event_id"], nid, r["servings"], r["added_by"], r["created_at"]))
-    for local_id, old_xcf in adapted:
-        conn.execute("UPDATE recipes SET adapted_from=? WHERE id=?",
-                     (id_map.get(old_xcf), local_id))
-    conn.execute("DELETE FROM app_search")
-    nq = 0
-    with _open_text(appsearch_path) as f:
-        for line in f:
-            try:
-                m = json.loads(line)
-            except Exception:
-                continue
-            q = (m.get("q") or "").strip()
-            if not q:
-                continue
-            ids = [id_map[c] for c in m.get("ids") or [] if c in id_map]
-            if not ids:
-                continue
-            conn.execute("INSERT OR REPLACE INTO app_search(q, ids) VALUES(?, ?)",
-                         (q, json.dumps(ids)))
-            nq += 1
-    conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_v1','1')")
-    conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_stats',?)",
-                 (json.dumps({"catalog": len(catalog), "queries": nq,
-                              "event_dishes_migrated": len(refs),
-                              "ts": int(time.time())}),))
-    conn.commit()
+    conn.execute("BEGIN")
+    try:
+        refs_rows = conn.execute(
+            "SELECT d.event_id, d.recipe_id old_recipe_id, r.xcf_id, d.servings,"
+            " d.added_by, d.created_at FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
+            " WHERE r.source='xcf'").fetchall()
+        keep_old = {r["old_recipe_id"] for r in refs_rows
+                    if (not r["xcf_id"]) or (r["xcf_id"] not in details)}
+        refs = [r for r in refs_rows if r["old_recipe_id"] not in keep_old]
+        adapted = []
+        for r in conn.execute(
+                "SELECT l.id local_id, o.xcf_id old_xcf FROM recipes l"
+                " JOIN recipes o ON o.id=l.adapted_from WHERE l.adapted_from IS NOT NULL"):
+            adapted.append((r["local_id"], r["old_xcf"]))
+        if keep_old:
+            ph = ",".join("?" * len(keep_old))
+            args = list(keep_old)
+            conn.execute(f"DELETE FROM event_dishes WHERE recipe_id IN"
+                         f" (SELECT id FROM recipes WHERE source='xcf' AND id NOT IN ({ph}))", args)
+            conn.execute(f"DELETE FROM recipes WHERE source='xcf' AND id NOT IN ({ph})", args)
+        else:
+            conn.execute("DELETE FROM event_dishes WHERE recipe_id IN"
+                         " (SELECT id FROM recipes WHERE source='xcf')")
+            conn.execute("DELETE FROM recipes WHERE source='xcf'")
+        now = _now()
+        for cid in catalog:
+            rec = details[cid]
+            cats = rec.get("categories") or []
+            dish = str(cats[0]) if cats else ""
+            ings = rec.get("ingredients") or []
+            steps = rec.get("steps") or []
+            blob = " ".join([rec.get("name", ""), dish, rec.get("author") or "",
+                             rec.get("desc") or "", " ".join(ings), " ".join(steps),
+                             " ".join(rec.get("labels") or [])]).lower()[:6000]
+            conn.execute(
+                "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+                "search_blob,created_at,xcf_id,image,detail_json,adapted_from)"
+                " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?,NULL)",
+                (rec.get("name", ""), dish, (rec.get("desc") or "")[:2000],
+                 (rec.get("author") or "")[:40],
+                 json.dumps(ings, ensure_ascii=False), json.dumps(steps, ensure_ascii=False),
+                 blob, now, cid, rec.get("cover") or "", json.dumps(rec, ensure_ascii=False)))
+        id_map = {r["xcf_id"]: r["id"] for r in conn.execute(
+            "SELECT id, xcf_id FROM recipes WHERE source='xcf' AND xcf_id IS NOT NULL")}
+        for r in refs:
+            nid = id_map[r["xcf_id"]]
+            conn.execute(
+                "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
+                " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+                " servings=excluded.servings, added_by=excluded.added_by",
+                (r["event_id"], nid, r["servings"], r["added_by"], r["created_at"]))
+        for local_id, old_xcf in adapted:
+            conn.execute("UPDATE recipes SET adapted_from=? WHERE id=?",
+                         (id_map.get(old_xcf), local_id))
+        conn.execute("DELETE FROM app_search")
+        nq = 0
+        with _open_text(appsearch_path) as f:
+            for line in f:
+                try:
+                    m = json.loads(line)
+                except Exception:
+                    continue
+                q = (m.get("q") or "").strip()
+                if not q:
+                    continue
+                ids = [id_map[c] for c in m.get("ids") or [] if c in id_map]
+                if not ids:
+                    continue
+                conn.execute("INSERT OR REPLACE INTO app_search(q, ids) VALUES(?, ?)",
+                             (q, json.dumps(ids)))
+                nq += 1
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_v1','1')")
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('fresh_catalog_stats',?)",
+                     (json.dumps({"catalog": len(catalog), "queries": nq,
+                                  "event_dishes_migrated": len(refs),
+                                  "ts": int(time.time())}),))
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
     _invalidate_cache()
     print(f"[jiayan] fresh catalog imported: dishes={len(catalog)} queries={nq} "
           f"event_dishes_migrated={len(refs)} kept_old={len(keep_old)} "
@@ -1460,9 +1465,20 @@ def search_recipes_page(conn: sqlite3.Connection, q: str, page: int = 1, page_si
     page_size = max(1, min(int(page_size or 20), 60))
     allowed = set(allowed_events or [])
     if not q:
-        items = search_recipes(conn, "", 12, allowed)
-        return {"total": len(items), "page": 1, "page_size": page_size,
-                "has_more": False, "results": items if page == 1 else []}
+        # 没搜索词：直接分页浏览全量下厨房离线目录（按目录排名顺序）
+        total = conn.execute(
+            "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
+        start = (page - 1) * page_size
+        db_rows = conn.execute(
+            "SELECT * FROM recipes WHERE source='xcf' ORDER BY id ASC LIMIT ? OFFSET ?",
+            (page_size, start)).fetchall()
+        ordered = []
+        for i, r in enumerate(db_rows):
+            rd = dict(r)
+            ordered.append((rd, max(1.0, 100.0 - i * 0.01), None, start + i + 1))
+        results = _hydrate_rows(conn, ordered)
+        return {"total": total, "page": page, "page_size": page_size,
+                "has_more": start + len(db_rows) < total, "results": results}
     rows = _all_rows(conn)
     by_id = {r["id"]: r for r in rows}
     app_ids = [rid for rid in (_app_search_ids(conn, q) or []) if rid in by_id]
