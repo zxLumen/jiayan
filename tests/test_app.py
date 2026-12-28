@@ -81,6 +81,14 @@ class ParseTest(unittest.TestCase):
         self.assertIsNone(self.p("【烫种】"))
         self.assertIsNone(self.p("[油酥]"))
 
+    def test_orphan_unit_prefix(self):
+        for raw, name in (("克盐", "盐"), ("片姜", "姜"), ("个鸡蛋", "鸡蛋"),
+                          ("勺生抽", "生抽"), ("瓣蒜", "蒜"), ("根葱", "葱")):
+            r = self.p(raw)
+            self.assertEqual((r["name"], r["basis"], r["qty"]), (name, "qual", None), raw)
+        # 八角 不是「八」+ 单位；不被误拆
+        self.assertEqual(self.p("八角").get("name"), "八角")
+
     def test_classify(self):
         self.assertEqual(J.classify("五花肉"), "肉蛋")
         self.assertEqual(J.classify("鲈鱼"), "水产")
@@ -102,27 +110,77 @@ class AggregateTest(unittest.TestCase):
         ]
         agg = J.aggregate_dishes(dishes)
         items = {it["key"]: it for it in agg["items"]}
-        pork = items["五花肉|mass"]
+        pork = items["五花肉"]
         self.assertEqual(pork["qty_text"], "1 kg")
         self.assertEqual(len(pork["breakdown"]), 2)
-        potato = items["土豆|mass"]
+        potato = items["土豆"]
         self.assertEqual(potato["qty_text"], "1.5 kg")  # 500g*1 + 500g*2
-        pepper = items["青椒|u:个"]
+        pepper = items["青椒"]
         self.assertEqual(pepper["qty_text"], "7 个")  # 3 + 2*2
-        egg = items["鸡蛋|u:个"]
+        egg = items["鸡蛋"]
         self.assertEqual(egg["qty_text"], "6 个")  # 3*2
-        salt = items["盐|qual"]
+        salt = items["盐"]
         self.assertEqual(salt["qty_text"], "适量")
         self.assertEqual(len(salt["breakdown"]), 2)
         self.assertEqual(agg["stats"]["dishes"], 3)
         cats = [it["category"] for it in agg["items"]]
         self.assertEqual(cats, sorted(cats, key=J.CATEGORY_ORDER.index))
 
+    def test_split_compound_and_merge_qual(self):
+        dishes = [
+            {"name": "可乐鸡翅", "servings": 1, "ingredients": [
+                "6个鸡翅", "1瓶可乐", "1勺老抽", "2勺料酒", "1勺生抽", "3片姜", "1根葱"]},
+            {"name": "红烧茄子", "servings": 1, "ingredients": [
+                "4只长条茄子", "少量蒜蓉，葱末，八角", "适量生抽，老抽，料酒", "少量盐，白糖"]},
+        ]
+        agg = J.aggregate_dishes(dishes)
+        items = {it["key"]: it for it in agg["items"]}
+        self.assertEqual(items["料酒"]["qty_text"], "2 勺 + 适量")
+        self.assertEqual(len(items["料酒"]["breakdown"]), 2)
+        self.assertEqual(items["生抽"]["qty_text"], "1 勺 + 适量")
+        self.assertEqual(items["老抽"]["qty_text"], "1 勺 + 适量")
+        for nm in ("蒜蓉", "葱末", "八角", "盐", "白糖"):
+            self.assertIn(nm, items)
+            self.assertEqual(items[nm]["qty_text"], "适量")
+        self.assertEqual(items["长条茄子"]["qty_text"], "4 只")
+        self.assertNotIn("生抽，老抽，料酒", items)
+        self.assertNotIn("盐，白糖", items)
+
+    def test_alias_and_orphan_unit_merge(self):
+        dishes = [
+            {"name": "菜A", "servings": 1, "ingredients": [
+                "5克盐", "克盐", "食盐", "2勺糖", "白糖", "姜片", "片姜"]},
+            {"name": "菜B", "servings": 1, "ingredients": [
+                "大蒜", "3瓣蒜", "瓣蒜", "1个鸡蛋", "个鸡蛋", "油", "食用油"]},
+        ]
+        agg = J.aggregate_dishes(dishes)
+        items = {it["key"]: it for it in agg["items"]}
+        self.assertEqual(items["盐"]["qty_text"], "5 g + 适量")
+        self.assertEqual(len(items["盐"]["breakdown"]), 3)
+        self.assertEqual(items["白糖"]["qty_text"], "2 勺 + 适量")
+        self.assertEqual(items["姜"]["qty_text"], "适量")
+        self.assertEqual(len(items["姜"]["breakdown"]), 2)
+        self.assertEqual(items["鸡蛋"]["qty_text"], "1 个 + 适量")
+        self.assertEqual(items["食用油"]["qty_text"], "适量")
+        self.assertNotIn("大蒜", items)
+        self.assertNotIn("糖", items)
+
+    def test_combo_and_prose_filter(self):
+        dishes = [{"name": "菜C", "servings": 1, "ingredients": [
+            "各10克葱姜蒜", "葱姜", "可以放，也可以不放白芝麻"]}]
+        agg = J.aggregate_dishes(dishes)
+        items = {it["key"]: it for it in agg["items"]}
+        self.assertEqual(items["葱"]["qty_text"], "10 g + 适量")
+        self.assertEqual(items["姜"]["qty_text"], "10 g + 适量")
+        self.assertEqual(items["蒜"]["qty_text"], "10 g")
+        for junk in ("白芝麻", "可以放", "也可以不放白芝麻"):
+            self.assertNotIn(junk, items)
+
     def test_serving_half(self):
         agg = J.aggregate_dishes([{"name": "x", "servings": 0.5, "ingredients": ["2个鸡蛋", "200克面粉"]}])
         items = {it["key"]: it for it in agg["items"]}
-        self.assertEqual(items["鸡蛋|u:个"]["qty_text"], "1 个")
-        self.assertEqual(items["面粉|mass"]["qty_text"], "100 g")
+        self.assertEqual(items["鸡蛋"]["qty_text"], "1 个")
+        self.assertEqual(items["面粉"]["qty_text"], "100 g")
 
 
 class ApiTest(unittest.TestCase):
@@ -200,18 +258,18 @@ class ApiTest(unittest.TestCase):
         st, agg = self.call("GET", f"/api/events/{eid}/ingredients")
         self.assertEqual(st, 200)
         items = {it["key"]: it for it in agg["items"]}
-        self.assertEqual(items["五花肉|mass"]["qty_text"], "1 kg")
-        self.assertEqual(items["青椒|u:个"]["qty_text"], "3 个")
+        self.assertEqual(items["五花肉"]["qty_text"], "1 kg")
+        self.assertEqual(items["青椒"]["qty_text"], "3 个")
         self.assertEqual(agg["stats"]["dishes"], 2)
 
         # 采购勾选持久化
-        st, d = self.call("POST", f"/api/events/{eid}/shopping/toggle", {"key": "五花肉|mass", "checked": True})
+        st, d = self.call("POST", f"/api/events/{eid}/shopping/toggle", {"key": "五花肉", "checked": True})
         self.assertEqual(st, 200)
         self.assertEqual(d["stats"]["checked"], 1)
         st, d = self.call("GET", f"/api/events/{eid}/shopping")
         chk = {it["key"]: it["checked"] for it in d["items"]}
-        self.assertTrue(chk["五花肉|mass"])
-        self.assertFalse(chk["盐|qual"])
+        self.assertTrue(chk["五花肉"])
+        self.assertFalse(chk["盐"])
 
         # 导出文本
         st, text = self.call("GET", f"/api/events/{eid}/shopping/export", raw=True)
@@ -297,8 +355,8 @@ class ApiTest(unittest.TestCase):
         self.assertIn("改编自下厨房《图文红烧肉》", det2["description"])
         st, agg = self.call("GET", f"/api/events/{eid}/ingredients")
         items = {it["key"]: it for it in agg["items"]}
-        self.assertEqual(items["五花肉|mass"]["qty_text"], "300 g")
-        self.assertEqual(items["鸡蛋|u:个"]["qty_text"], "3 个")
+        self.assertEqual(items["五花肉"]["qty_text"], "300 g")
+        self.assertEqual(items["鸡蛋"]["qty_text"], "3 个")
 
         # 5) 图片静态服务 + 路径穿越拦截
         imgdir = tempfile.mkdtemp(prefix="jiayan-img-")

@@ -78,6 +78,7 @@ TAIL_RE = re.compile(
 QUAL_RE = re.compile(r"(适量|少许|少量|若干|酌情|一点|随意|按需|看个人|按口味)")
 SECTION_RE = re.compile(r"^[【\[].*[】\]]$")
 PAREN_RE = re.compile(r"[（(]([^（）()]*)[）)]")
+_UNIT_HEAD_RE = re.compile(r"^(" + UNIT_PAT + r")\s*(.+)$")
 CN_DIGIT = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
             "六": 6, "七": 7, "八": 8, "九": 9}
 
@@ -149,6 +150,7 @@ def parse_ingredient(raw: str) -> dict | None:
     note_parts = PAREN_RE.findall(raw)
     body = PAREN_RE.sub(" ", raw)
     body = body.replace("\u3000", " ").strip()
+    body = re.sub(r"^各\s*", "", body)  # 「各10克葱姜蒜」->「10克葱姜蒜」
     body = re.sub(r"\s+", " ", body)
     note = "；".join(p.strip() for p in note_parts if p.strip())[:60]
 
@@ -182,6 +184,15 @@ def parse_ingredient(raw: str) -> dict | None:
         if qty is not None and name:
             return _mk_parsed(raw, name, qty, unit, note)
 
+    # 3.5) 语料丢了数字只剩单位：克盐 / 片姜 / 勺生抽 / 个鸡蛋 -> 按「适量」处理并去掉单位首字
+    m = _UNIT_HEAD_RE.match(body)
+    if m:
+        rest = m.group(2).strip()
+        rest = _clean_name(rest)
+        if rest and len(rest) >= 1 and not re.match(r"^[的之]", rest):
+            return {"raw": raw, "name": rest, "basis": "qual", "qty": None,
+                    "unit": "", "note": note}
+
     # 4) 无数量：按需
     name = _clean_name(body) or _clean_name(raw)
     if not name:
@@ -199,6 +210,52 @@ def _mk_parsed(raw: str, name: str, qty: float, unit: str, note: str) -> dict:
                 "qty": qty * VOLUME_UNITS[unit], "unit": "ml", "note": note}
     return {"raw": raw, "name": name, "basis": "u:" + unit,
             "qty": qty, "unit": unit, "note": note}
+
+
+_SPLIT_NAME_RE = re.compile(r"[，,、/／＋+&]")
+
+# 明显同物异名 -> 统一名（只在汇总层生效，详情页仍显示原文）
+NAME_ALIAS = {
+    "食盐": "盐", "精盐": "盐",
+    "糖": "白糖", "砂糖": "白糖", "白砂糖": "白糖", "细砂糖": "白糖", "绵白糖": "白糖",
+    "油": "食用油", "植物油": "食用油", "色拉油": "食用油",
+    "大蒜": "蒜", "蒜头": "蒜", "蒜瓣": "蒜", "蒜子": "蒜",
+    "生姜": "姜", "姜片": "姜", "老姜": "姜",
+    "小葱": "葱", "香葱": "葱",
+    "土鸡蛋": "鸡蛋", "柴鸡蛋": "鸡蛋",
+}
+
+
+def _canonical_name(name: str) -> str:
+    return NAME_ALIAS.get(name, name)
+
+
+COMBO_NAMES = {
+    "葱姜蒜": ("葱", "姜", "蒜"), "葱姜": ("葱", "姜"),
+    "姜蒜": ("姜", "蒜"), "葱蒜": ("葱", "蒜"),
+}
+_PROSE_RE = re.compile(r"(可以|也可|不放|根据|按个人|随意|视情况|喜欢|看个人)")
+
+
+def _split_ingredient_name(name: str) -> list[str]:
+    """「生抽，老抽，料酒」这类合写食材拆成单项；保留原顺序去重。"""
+    out = []
+    for piece in _SPLIT_NAME_RE.split(name or ""):
+        piece = re.sub(r"(各|等|类)$", "", piece.strip()).strip()
+        if not piece or _PROSE_RE.search(piece):
+            continue
+        for one in COMBO_NAMES.get(piece, (piece,)):
+            one = _canonical_name(one)
+            if one and one not in out:
+                out.append(one)
+    return out
+
+
+def parse_ingredient_parts(raw: str) -> list[dict]:
+    p = parse_ingredient(raw)
+    if p is None:
+        return []
+    return [dict(p, name=nm) for nm in _split_ingredient_name(p["name"])]
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +341,7 @@ def _fmt_qty(basis: str, qty: float, unit: str) -> str:
 
 
 def aggregate_dishes(dishes: list[dict]) -> dict:
-    """dishes: [{recipe_id, dish_id, name, servings, added_by, ingredients:[...]}]"""
+    """按「食材名」合并：合写拆分、斤/两/kg 归一、计数同单位相加、「适量/少量」并入同一食材。"""
     items: dict[str, dict] = {}
     raw_lines = 0
     for d in dishes:
@@ -292,36 +349,45 @@ def aggregate_dishes(dishes: list[dict]) -> dict:
         if servings <= 0:
             servings = 1
         for line in d.get("ingredients", []):
-            p = parse_ingredient(line)
-            if p is None:
+            parts = parse_ingredient_parts(line)
+            if not parts:
                 continue
             raw_lines += 1
-            basis = p["basis"]
-            qty = None if p["qty"] is None else p["qty"] * servings
-            key = f"{p['name']}|{basis}"
-            it = items.get(key)
-            if it is None:
-                it = items[key] = {
-                    "key": key, "name": p["name"], "basis": basis,
-                    "category": classify(p["name"]), "qty": 0.0 if qty is not None else None,
-                    "quantified": qty is not None,
-                    "breakdown": [],
-                }
-            if qty is not None:
-                it["qty"] = (it["qty"] or 0.0) + qty
-                it["quantified"] = True
-            contrib = _fmt_qty(basis, qty, p["unit"]) if qty is not None else "适量"
-            it["breakdown"].append({
-                "dish": d["name"], "raw": p["raw"], "servings": servings,
-                "contribution": contrib, "note": p.get("note") or "",
-            })
+            for p in parts:
+                name = p["name"]
+                it = items.get(name)
+                if it is None:
+                    it = items[name] = {
+                        "key": name, "name": name, "category": classify(name),
+                        "parts": {}, "has_qual": False, "breakdown": [],
+                    }
+                basis = p["basis"]
+                if basis == "qual" or p["qty"] is None:
+                    it["has_qual"] = True
+                    contrib = "适量"
+                else:
+                    qty = p["qty"] * servings
+                    it["parts"][basis] = it["parts"].get(basis, 0.0) + qty
+                    contrib = _fmt_qty(basis, qty, p["unit"])
+                it["breakdown"].append({
+                    "dish": d["name"], "raw": p["raw"], "servings": servings,
+                    "contribution": contrib, "note": p.get("note") or "",
+                })
     out = []
     for it in items.values():
-        qty_text = _fmt_qty(it["basis"], it["qty"], it["basis"][2:] if it["basis"].startswith("u:") else "") \
-            if it["quantified"] else "适量"
-        it["qty_text"] = qty_text
-        it.pop("qty", None)
-        it.pop("quantified", None)
+        parts = it.pop("parts")
+        texts = []
+        if "mass" in parts:
+            texts.append(_fmt_qty("mass", parts["mass"], ""))
+        if "vol" in parts:
+            texts.append(_fmt_qty("vol", parts["vol"], ""))
+        for b, q in parts.items():
+            if b in ("mass", "vol"):
+                continue
+            texts.append(_fmt_qty(b, q, b[2:]))
+        if it["has_qual"]:
+            texts.append("适量")
+        it["qty_text"] = " + ".join(texts) if texts else "适量"
         out.append(it)
     out.sort(key=lambda x: (CATEGORY_ORDER.index(x["category"]), x["name"]))
     return {"items": out, "stats": {"dishes": len(dishes), "raw_lines": raw_lines,
@@ -823,8 +889,15 @@ def aggregate_event(conn, event_id: int, with_checks: bool = False) -> dict:
     dishes = list_dishes(conn, event_id)
     agg = aggregate_dishes(dishes)
     if with_checks:
-        checks = {r["item_key"]: bool(r["checked"]) for r in conn.execute(
-            "SELECT item_key, checked FROM shopping_checks WHERE event_id=?", (event_id,))}
+        checks = {}
+        for r in conn.execute("SELECT item_key, checked FROM shopping_checks WHERE event_id=?",
+                              (event_id,)):
+            k = r["item_key"]
+            v = bool(r["checked"])
+            checks[k] = v
+            # 旧版 key 形如「生抽|u:勺」「盐|qual」，迁移到按食材名的新 key
+            if "|" in k:
+                checks.setdefault(k.split("|", 1)[0], v)
         for it in agg["items"]:
             it["checked"] = checks.get(it["key"], False)
         agg["stats"]["checked"] = sum(1 for it in agg["items"] if it["checked"])
