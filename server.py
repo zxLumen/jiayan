@@ -1240,7 +1240,7 @@ def _all_rows(conn: sqlite3.Connection) -> list[dict]:
             if _enriched_cache is None:
                 rows = conn.execute(
                     "SELECT id, source, name, dish, author, search_blob, image, detail_json,"
-                    " owner_event_id, heat FROM recipes").fetchall()
+                    " owner_event_id, heat, ingredients FROM recipes").fetchall()
                 _enriched_cache = [dict(r) for r in rows]
     return _enriched_cache
 
@@ -1422,11 +1422,12 @@ def _local_scored(conn: sqlite3.Connection, q: str, allowed_events=None):
         blob = r["search_blob"] or ""
         name = (r["name"] or "").lower()
         dish = (r["dish"] or "").lower()
+        ings_l = (r.get("ingredients") or "").lower()
         score = 0.0
         ok = True
         any_hit = False
         for t, bgs in token_info:
-            if t in blob:
+            if t in name or t in dish or t in ings_l:
                 any_hit = True
                 if t in name:
                     score += 60
@@ -1438,18 +1439,21 @@ def _local_scored(conn: sqlite3.Connection, q: str, allowed_events=None):
                     score += 25
                 score += 4
             else:
-                # 容错：按二字片段匹配（「土豆牛肋条」≈「土豆炖牛肋条」）
+                # 容错：按菜名/菜系的二字片段匹配（「土豆牛肋条」≈「土豆炖牛肋条」），
+                # 只认 ≥65% 片段命中，避免「小青龙」因半个词匹配到一堆无关热门菜
                 if not bgs:
                     ok = False
                     break
-                hit = sum(1 for bg in bgs if bg in blob)
-                if hit / len(bgs) < 0.5 or (len(t) >= 4 and hit < 2):
+                nhit = sum(1 for bg in bgs if bg in name)
+                dhit = sum(1 for bg in bgs if bg in dish)
+                nratio = nhit / len(bgs)
+                dratio = dhit / len(bgs)
+                best = max(nratio, dratio)
+                if best < 0.65 or (len(t) >= 4 and max(nhit, dhit) < 2):
                     ok = False
                     break
                 any_hit = True
-                nratio = sum(1 for bg in bgs if bg in name) / len(bgs)
-                dratio = sum(1 for bg in bgs if bg in dish) / len(bgs)
-                score += nratio * 50 + (hit / len(bgs)) * 8 + dratio * 15
+                score += nratio * 50 + dratio * 15 + best * 8
                 if nratio >= 0.75:
                     score += 10
         if not ok or not any_hit:
@@ -1560,21 +1564,25 @@ def search_recipes_page(conn: sqlite3.Connection, q: str, page: int = 1, page_si
     rows = _all_rows(conn)
     by_id = {r["id"]: r for r in rows}
     app_ids = [rid for rid in (_app_search_ids(conn, q) or []) if rid in by_id]
+    app_rank = {rid: i + 1 for i, rid in enumerate(app_ids)}
     app_set = set(app_ids)
     local = [(sc, r) for sc, r in _local_scored(conn, q, allowed) if r["id"] not in app_set]
-    ordered = []
-    for rank, rid in enumerate(app_ids):
-        ordered.append((by_id[rid], max(1.0, 100 - rank * 2), rank + 1, rank + 1))
-    for sc, r in local:
-        ordered.append((r, sc, None, None))
-    total = len(ordered)
+    merged = [(by_id[rid], 0.0) for rid in app_ids] + [(r, sc) for sc, r in local]
+    # 统一按「做过人数」降序（同分按评分、id），App 原序只保留 app_rank 供参考
+    def _heat_key(item):
+        r = item[0]
+        h = float(r.get("heat") or 0)
+        try:
+            rt = float(_rating(r.get("detail_json")) or 0)
+        except Exception:
+            rt = 0.0
+        return (-h, -rt, r["id"])
+    merged.sort(key=_heat_key)
+    total = len(merged)
     start = (page - 1) * page_size
-    sl = ordered[start:start + page_size]
-    for i, item in enumerate(sl):
-        # 全局名次填到 rank（本地命中没有 app_rank）
-        item_list = list(item)
-        item_list[3] = start + i + 1
-        sl[i] = tuple(item_list)
+    sl = []
+    for i, (r, sc) in enumerate(merged[start:start + page_size]):
+        sl.append((r, sc, app_rank.get(r["id"]), start + i + 1))
     results = _hydrate_rows(conn, sl)
     return {"total": total, "page": page, "page_size": page_size,
             "has_more": start + len(sl) < total, "results": results}
