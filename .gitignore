@@ -15,3 +15,4 @@ data/fresh/*.jsonl
 data/fresh/*_DONE
 data/fresh/need_details.txt
 data/rank/
+data/backfill/
