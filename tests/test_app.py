@@ -47,7 +47,7 @@ class ParseTest(unittest.TestCase):
         r = self.p("盐 3克")
         self.assertEqual((r["name"], r["qty"]), ("盐", 3.0))
         r = self.p("生抽 1汤匙")
-        self.assertEqual((r["name"], r["basis"], r["qty"], r["unit"]), ("生抽", "u:汤匙", 1.0, "汤匙"))
+        self.assertEqual((r["name"], r["basis"], r["qty"], r["unit"]), ("生抽", "u:勺", 1.0, "勺"))
 
     def test_counts_and_cn_numbers(self):
         r = self.p("2个番茄")
@@ -95,7 +95,9 @@ class ParseTest(unittest.TestCase):
         r = self.p("1克左右盐")
         self.assertEqual((r["name"], r["basis"], r["qty"]), ("盐", "mass", 1.0))
         r = self.p("2汤勺啤酒")
-        self.assertEqual((r["name"], r["basis"], r["qty"]), ("啤酒", "u:汤勺", 2.0))
+        self.assertEqual((r["name"], r["basis"], r["qty"], r["unit"]), ("啤酒", "u:勺", 2.0, "勺"))
+        r = self.p("1/8 teaspoon盐")
+        self.assertEqual((r["name"], r["basis"], r["qty"]), ("盐", "u:小勺", 0.125))
 
     def test_classify(self):
         self.assertEqual(J.classify("五花肉"), "肉蛋")
@@ -150,7 +152,7 @@ class AggregateTest(unittest.TestCase):
         for nm in ("蒜蓉", "葱末", "八角", "盐", "白糖"):
             self.assertIn(nm, items)
             self.assertEqual(items[nm]["qty_text"], "适量")
-        self.assertEqual(items["长条茄子"]["qty_text"], "4 只")
+        self.assertEqual(items["长条茄子"]["qty_text"], "4 个")
         self.assertNotIn("生抽，老抽，料酒", items)
         self.assertNotIn("盐，白糖", items)
 
@@ -183,6 +185,19 @@ class AggregateTest(unittest.TestCase):
         self.assertEqual(items["蒜"]["qty_text"], "10 g")
         for junk in ("白芝麻", "可以放", "也可以不放白芝麻"):
             self.assertNotIn(junk, items)
+
+    def test_unit_alias_and_trailing_digit_names(self):
+        dishes = [
+            {"name": "可乐鸡翅", "servings": 1, "ingredients": ["1汤匙生抽", "1克左右盐"]},
+            {"name": "土豆炖牛肋条", "servings": 1, "ingredients": ["2勺生抽", "4克盐"]},
+            {"name": "红烧茄子", "servings": 1, "ingredients": ["生抽1勺", "盐4克", "白糖3克"]},
+        ]
+        agg = J.aggregate_dishes(dishes)
+        items = {it["key"]: it for it in agg["items"]}
+        self.assertEqual(items["生抽"]["qty_text"], "4 勺")
+        self.assertEqual(len(items["生抽"]["breakdown"]), 3)
+        self.assertEqual(items["盐"]["qty_text"], "9 g")  # 1g + 4g + 4g
+        self.assertEqual(items["白糖"]["qty_text"], "3 g")
 
     def test_serving_half(self):
         agg = J.aggregate_dishes([{"name": "x", "servings": 0.5, "ingredients": ["2个鸡蛋", "200克面粉"]}])

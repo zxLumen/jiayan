@@ -63,6 +63,20 @@ COUNT_UNITS = [
     "汤匙", "茶匙", "匙", "滴", "团", "份", "支", "串", "管", "板", "排", "笼",
     "打", "小把", "大把", "小勺", "大勺", "小碗", "小个", "大个", "小撮",
     "汤勺", "大汤勺", "小汤勺", "大匙", "小匙", "捏", "圈", "株", "撮", "捆",
+    "茶勺", "瓷勺", "盎司",
+]
+# 同义计数单位归一：1 汤匙 == 1 大勺 == 1 勺；茶匙 == 小勺；只→个；粒→颗
+UNIT_ALIAS = {
+    "汤勺": "勺", "汤匙": "勺", "大勺": "勺", "大汤勺": "勺", "大匙": "勺", "瓷勺": "勺",
+    "茶匙": "小勺", "茶勺": "小勺", "小汤勺": "小勺", "小匙": "小勺",
+    "只": "个", "粒": "颗",
+}
+EN_UNIT_SUBS = [
+    (re.compile(r"(?i)teaspoons?|tsp\.?"), "茶匙"),
+    (re.compile(r"(?i)tablespoons?|tbsp\.?"), "汤匙"),
+    (re.compile(r"(?i)cups?"), "杯"),
+    (re.compile(r"(?i)grams?"), "克"),
+    (re.compile(r"(?i)ounces?|oz\.?"), "盎司"),
 ]
 ALL_UNITS = sorted(set(MASS_UNITS) | set(VOLUME_UNITS) | set(COUNT_UNITS),
                    key=len, reverse=True)
@@ -165,6 +179,8 @@ def parse_ingredient(raw: str) -> dict | None:
     body = PAREN_RE.sub(" ", raw)
     body = body.replace("\u3000", " ").strip()
     body = re.sub(r"^各\s*", "", body)  # 「各10克葱姜蒜」->「10克葱姜蒜」
+    for rx, rep in EN_UNIT_SUBS:
+        body = rx.sub(rep, body)
     body = re.sub(r"\s+", " ", body)
     note = "；".join(p.strip() for p in note_parts if p.strip())[:60]
 
@@ -226,6 +242,7 @@ def _mk_parsed(raw: str, name: str, qty: float, unit: str, note: str) -> dict:
     if unit in VOLUME_UNITS:
         return {"raw": raw, "name": name, "basis": "vol",
                 "qty": qty * VOLUME_UNITS[unit], "unit": "ml", "note": note}
+    unit = UNIT_ALIAS.get(unit, unit)
     return {"raw": raw, "name": name, "basis": "u:" + unit,
             "qty": qty, "unit": unit, "note": note}
 
@@ -255,7 +272,7 @@ COMBO_NAMES = {
 _PROSE_RE = re.compile(
     r"(可以|也可|不放|根据|按个人|随意|视情况|喜欢|看个人|配方|以下|以上|tips|好好看|"
     r"答应我|看最后|见最后|如果|或者|点缀|不需要|准备|说明|备注|适量|少许|少量|若干|步骤|"
-    r"酌情|按需|用量)")
+    r"酌情|按需|用量|就够了|按我的|人量)")
 _JUNK_CHARS_RE = re.compile(r"[#👇🍵🥔🧸ྀི❗️‼️~～]")
 
 
@@ -264,6 +281,8 @@ def _split_ingredient_name(name: str) -> list[str]:
     out = []
     for piece in _SPLIT_NAME_RE.split(name or ""):
         piece = re.sub(r"(各|等|类)$", "", piece.strip()).strip()
+        if re.search(r"[\d０-９]+$", piece) and re.sub(r"[\d０-９]+$", "", piece).strip():
+            piece = re.sub(r"[\d０-９]+$", "", piece).strip()  # 「盐4」「生抽1」→ 盐 / 生抽
         if (not piece or len(piece) > 12 or _PROSE_RE.search(piece)
                 or _JUNK_CHARS_RE.search(piece)):
             continue
