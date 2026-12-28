@@ -64,12 +64,18 @@ COUNT_UNITS = [
     "打", "小把", "大把", "小勺", "大勺", "小碗", "小个", "大个", "小撮",
     "汤勺", "大汤勺", "小汤勺", "大匙", "小匙", "捏", "圈", "株", "撮", "捆",
     "茶勺", "瓷勺", "盎司",
+    "小块", "大块", "小段", "大段", "小根", "大根", "小朵", "大朵", "大片", "小片",
+    "小条", "大条", "小颗", "大颗", "小片", "小撮",
 ]
-# 同义计数单位归一：1 汤匙 == 1 大勺 == 1 勺；茶匙 == 小勺；只→个；粒→颗
+# 同义计数单位归一：1 汤匙 == 1 大勺 == 1 勺；茶匙 == 小勺；只→个；粒→颗；大小X→X
 UNIT_ALIAS = {
     "汤勺": "勺", "汤匙": "勺", "大勺": "勺", "大汤勺": "勺", "大匙": "勺", "瓷勺": "勺",
     "茶匙": "小勺", "茶勺": "小勺", "小汤勺": "小勺", "小匙": "小勺",
     "只": "个", "粒": "颗",
+    "小块": "块", "大块": "块", "小段": "段", "大段": "段", "小根": "根", "大根": "根",
+    "小朵": "朵", "大朵": "朵", "大片": "片", "小片": "片", "小条": "条", "大条": "条",
+    "小颗": "颗", "大颗": "颗", "小把": "把", "大把": "把", "小碗": "碗", "小个": "个",
+    "大个": "个",
 }
 EN_UNIT_SUBS = [
     (re.compile(r"(?i)teaspoons?|tsp\.?"), "茶匙"),
@@ -89,7 +95,7 @@ CN_NUM_PAT = (
     r"|[半几一二三四五六七八九两]"
 )
 NUM_PAT = (
-    r"\d+(?:\.\d+)?\s*[-~到至、或]\s*\d+(?:\.\d+)?"
+    r"\d+(?:\.\d+)?\s*[-~到至、或一]\s*\d+(?:\.\d+)?"
     r"|\d+/\d+"
     r"|\d+(?:\.\d+)?"
     r"|" + CN_NUM_PAT
@@ -137,7 +143,7 @@ def _cn_to_num(s: str) -> float | None:
 
 def _num_value(tok: str) -> float | None:
     tok = tok.strip()
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*[-~到至、或]\s*(\d+(?:\.\d+)?)$", tok)
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*[-~到至、或一]\s*(\d+(?:\.\d+)?)$", tok)
     if m:
         # 区间取上限：采购宁多勿少
         return float(m.group(2))
@@ -254,10 +260,24 @@ NAME_ALIAS = {
     "食盐": "盐", "精盐": "盐",
     "糖": "白糖", "砂糖": "白糖", "白砂糖": "白糖", "细砂糖": "白糖", "绵白糖": "白糖",
     "油": "食用油", "植物油": "食用油", "色拉油": "食用油",
-    "大蒜": "蒜", "蒜头": "蒜", "蒜瓣": "蒜", "蒜子": "蒜",
-    "生姜": "姜", "姜片": "姜", "老姜": "姜",
-    "小葱": "葱", "香葱": "葱",
+    "大蒜": "蒜", "蒜头": "蒜", "蒜瓣": "蒜", "蒜子": "蒜", "蒜蓉": "蒜", "蒜末": "蒜", "蒜泥": "蒜",
+    "生姜": "姜", "姜片": "姜", "老姜": "姜", "姜丝": "姜", "姜末": "姜",
+    "小葱": "葱", "香葱": "葱", "葱花": "葱", "葱末": "葱", "葱段": "葱", "葱丝": "葱",
     "土鸡蛋": "鸡蛋", "柴鸡蛋": "鸡蛋",
+    "番茄": "番茄", "西红柿": "番茄",
+    "马铃薯": "土豆", "地瓜": "红薯",
+    "包菜": "包菜", "圆白菜": "包菜", "卷心菜": "包菜", "甘蓝": "包菜",
+    "花菜": "菜花", "菜花": "菜花",
+    "生粉": "淀粉", "玉米淀粉": "淀粉",
+    "芝麻油": "香油", "麻油": "香油",
+    "熟白芝麻": "白芝麻", "熟芝麻": "白芝麻",
+    "鸡翅中": "鸡翅", "鸡中翅": "鸡翅",
+    "番茄沙司": "番茄酱",
+    "红枣": "红枣", "大枣": "红枣",
+    "花生": "花生", "花生米": "花生",
+    "枸杞子": "枸杞",
+    "香菜": "香菜", "芫荽": "香菜",
+    "辣椒干": "干辣椒",
 }
 
 
@@ -830,6 +850,167 @@ SAMPLE_NAMES = ["红烧肉", "番茄炒蛋", "可乐鸡翅", "清蒸鲈鱼", "�
                 "宫保鸡丁", "酸辣土豆丝", "蒜蓉西兰花", "紫菜蛋花汤", "红烧排骨", "地三鲜"]
 
 
+_DETAIL_QTY_START_RE = re.compile(
+    r"^(?:约|大约|大概)?\s*(?:\d|半|几|[一二两三四五六七八九十]|适量|少许|少量|若干)")
+_FULLWIDTH_TRANS = str.maketrans({
+    "０": "0", "１": "1", "２": "2", "３": "3", "４": "4", "５": "5", "６": "6",
+    "７": "7", "８": "8", "９": "9", "．": ".", "～": "-", "〜": "-", "—": "-",
+    "–": "-", "－": "-", "－": "-", "～": "-", "〜": "-",
+})
+_QUAL_WORDS = {
+    "适量", "少许", "少量", "若干", "酌情", "酌量", "一点", "一点点", "一丢丢", "一丢", "按需",
+    "随意", "看个人", "按口味", "随喜", "适中", "微量", "足量", "大量", "任意", "可选",
+    "可有可无", "可加可不加", "可放可不放", "根据个人口味", "根据口味添加", "按个人口味",
+    "看自己", "看情况", "自定", "自定量", "些许", "略微", "数片", "数滴", "几滴", "几个",
+    "几片", "几根", "数根", "些", "少量", "少许", "按自己口味", "随自己喜好", "依据口味",
+    "依个人口味", "视情况", "按人数", "按人数适量", "多点", "多一些", "多一点", "少许",
+}
+_QUAL_HINT_RE = re.compile(
+    r"(适量|少许|少量|若干|酌情|酌量|按|根据|看|随|视|可|任|自|微|些|足|大量|适中|数片|数滴|"
+    r"几滴|一点|一丢|多点|依个人|依据|喜好|口味)")
+_SIZE_PREFIX_RE = re.compile(r"^(小半|大半|一半|半|十几|一(?=[小大整]))")
+_AMOUNT_NAME_QTY_RE = re.compile(
+    r"^(\d+(?:\.\d+)?\s*(?:克|g|G|千克|kg|KG|斤|两|个|只|根|片|勺|汤勺|汤匙|茶匙|毫升|ml|ML|"
+    r"L|升|颗|粒|把|块|条|段|瓣|杯|碗|滴)[左右的约]*)(.+)$")
+
+
+def _fmt_num(v: float) -> str:
+    return f"{round(v, 3):g}"
+
+
+def normalize_amount(amt: str) -> str:
+    """把所有下厨房用量写法统一成解析器可处理的干净写法（无法定量的归「适量」）。"""
+    s = str(amt or "").strip()
+    if not s:
+        return ""
+    s = (s.replace("½", "1/2").replace("¼", "1/4").replace("¾", "3/4")
+         .replace("⅓", "1/3").replace("⅔", "2/3"))
+    s = s.translate(_FULLWIDTH_TRANS)
+    s = re.sub(r"\s+", "", s)
+    s = re.sub(r"^各", "", s)
+    s = re.sub(r"^(差不多|大约|大概|约)", "", s)
+    if s in ALL_UNITS:  # 只剩单位没数字 → 分量未知
+        return "适量"
+    if s in _QUAL_WORDS:
+        return "适量"
+    # 范围分隔符统一（2一3个 / 2~3个 / 2至3个 / 2、3个）
+    s = re.sub(r"(\d)\s*[~至到、或一—–-]+\s*(\d)", r"\1-\2", s)
+    # 大小半 / 一半 / 半 / 十几 / 一小勺
+    if s.startswith("小半") and len(s) > 2:
+        s = "0.25" + s[2:]
+    elif s.startswith("大半") and len(s) > 2:
+        s = "0.75" + s[2:]
+    elif s.startswith("一半") and len(s) > 2:
+        s = "0.5" + s[2:]
+    elif s.startswith("半") and len(s) > 1:
+        s = "0.5" + s[1:]
+    elif s.startswith("十几") and len(s) > 2:
+        s = "15" + s[2:]
+    else:
+        m = re.match(r"^一整个(.+)$", s)
+        if m:
+            s = "1个" + m.group(1)
+        elif _SIZE_PREFIX_RE.match(s) and s.startswith("一") and len(s) > 1:
+            s = "1" + s[1:]
+    # 1个半 → 1.5个
+    m = re.match(r"^(\d+(?:\.\d+)?)([^\d\s.]+)半$", s)
+    if m:
+        try:
+            s = _fmt_num(float(m.group(1)) + 0.5) + m.group(2)
+        except Exception:
+            pass
+    # 去掉括号备注后做校验
+    core = PAREN_RE.sub("", s).strip()
+    if not core:
+        return "适量"
+    if core in _QUAL_WORDS:
+        return "适量"
+    p = parse_ingredient(core + "盐")
+    if p and p.get("qty") is not None:
+        return core
+    if p and p.get("basis") == "qual":
+        if _QUAL_HINT_RE.search(core) or len(core) > 6:
+            return "适量"
+    if re.match(r"^\d+(?:\.\d+)?$", core):  # 只有数字没单位
+        return core + "份"
+    return "适量"
+
+
+def _is_junk_name(nm: str) -> bool:
+    if not nm:
+        return True
+    if not re.search(r"[\u4e00-\u9fffA-Za-z]", nm):
+        return True
+    if re.search(r"[：:]$", nm) or re.fullmatch(r"[【\[].*[】\]]", nm):
+        return True
+    if re.match(r"^[👇⬇️✅❌✨🍀]+$", nm) or "👇" in nm:
+        return True
+    return False
+
+
+def normalize_detail_ingredients(ings) -> list[dict]:
+    """菜谱侧兜底：把所有下厨房「用料明细」统一清洗成 名称 / 用量 干净成对。
+
+    覆盖：名称尾数字+纯单位用量（生抽1/勺 → 生抽/1勺）、纯单位用量（→适量）、
+    序号前缀（1.花椒）、名称自带数量（60克左右的鸡蛋/1只 → 鸡蛋/1只）、
+    各种口语用量（一小块/小半勺/各1个/十几粒/1个半/根据口味/👇/可选…）。
+    """
+    out = []
+    for x in ings or []:
+        if isinstance(x, dict):
+            nm = str(x.get("name") or "").strip()
+            amt = str(x.get("amount") or "").strip()
+        else:
+            nm, amt = str(x or "").strip(), ""
+        if not nm:
+            continue
+        nm = re.sub(r"^\d+\ufe0f?\u20e3\s*", "", nm).strip()  # 1⃣️面团 → 面团
+        nm = nm.strip("（）()[]【】 ")
+        nm = re.sub(r"^\d+\s*[.、．)）]\s*", "", nm).strip()  # 1.花椒 → 花椒
+        nm = re.sub(r"[（(].*$", "", nm).strip()  # 去掉括号备注（含未闭合括号）
+        nm = re.sub(r"^(适量|少许|少量|若干)", "", nm).strip()
+        if _is_junk_name(nm):
+            continue
+        # 名称尾部数字：生抽1+勺 / 盐4+克 / 细砂糖1+20克
+        m = re.search(r"(\d+(?:\.\d+)?)$", nm)
+        if m:
+            base = nm[:m.start()].strip()
+            if base and (re.search(r"[\u4e00-\u9fff]", base) or len(base) >= 2):
+                if not amt:
+                    nm = base
+                    amt = m.group(1) + "份"
+                elif amt in ALL_UNITS or not _DETAIL_QTY_START_RE.match(amt):
+                    nm = base
+                    amt = m.group(1) + amt
+                else:
+                    nm = base
+        # 名称自带数量（仅在另有用量时剥离）
+        if amt:
+            m2 = _AMOUNT_NAME_QTY_RE.match(nm)
+            if m2 and m2.group(2).strip():
+                nm = m2.group(2).strip()
+        amt2 = normalize_amount(amt)
+        if _is_junk_name(nm):
+            continue
+        out.append({"name": nm, "amount": amt2})
+    return out
+
+
+def detail_lines_from_ingredients(pairs: list[dict]) -> list[str]:
+    """把清洗后的「名称/用量」拼成采购汇总用的文本行。"""
+    lines = []
+    for x in pairs or []:
+        nm = (x.get("name") or "").strip()
+        amt = (x.get("amount") or "").strip()
+        if not nm:
+            continue
+        if amt and _DETAIL_QTY_START_RE.match(amt):
+            lines.append((amt + nm).strip())
+        else:
+            lines.append(nm)
+    return lines
+
+
 def _detail_public(detail_json: str | None) -> dict | None:
     if not detail_json:
         return None
@@ -845,7 +1026,7 @@ def _detail_public(detail_json: str | None) -> dict | None:
         "categories": d.get("categories") or [], "labels": d.get("labels") or [],
         "tips": d.get("tips") or "", "url": d.get("url") or "",
         "author_avatar": d.get("author_avatar") or "",
-        "ingredients_detail": d.get("ingredients_detail") or [],
+        "ingredients_detail": normalize_detail_ingredients(d.get("ingredients_detail") or []),
         "step_images": d.get("step_images") or [],
     }
 

@@ -54,14 +54,23 @@ def img_urls(ident: str, w: int, q: int) -> str:
 def parse_detail(r: dict, q: str) -> dict:
     rid = str(r["id"])
     author = r.get("author") or {}
-    ings, ings_detail = [], []
+    raw_pairs = []
     for x in r.get("ingredient") or []:
         nm = (x.get("name") or "").strip()
         amt = (x.get("amount") or "").strip()
-        if not nm:
-            continue
-        ings_detail.append({"name": nm, "amount": amt})
-        ings.append((amt + nm).strip() if (amt and QTY_RE.match(amt)) else nm)
+        if nm:
+            raw_pairs.append({"name": nm, "amount": amt})
+    try:
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        import server as _sv  # 复用同一套用料清洗规则
+        ings_detail = _sv.normalize_detail_ingredients(raw_pairs)
+        ings = _sv.detail_lines_from_ingredients(ings_detail)
+    except Exception:
+        ings_detail = raw_pairs
+        ings = [(x["amount"] + x["name"]).strip()
+                if (x["amount"] and QTY_RE.match(x["amount"])) else x["name"]
+                for x in raw_pairs]
     steps, step_idents, step_imgs, jobs = [], [], [], []
     cover_ident = (r.get("image") or {}).get("ident") or ""
     cover_path = f"/img/xcf/{rid}/cover.webp" if cover_ident else ""

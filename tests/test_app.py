@@ -149,12 +149,49 @@ class AggregateTest(unittest.TestCase):
         self.assertEqual(len(items["料酒"]["breakdown"]), 2)
         self.assertEqual(items["生抽"]["qty_text"], "1 勺 + 适量")
         self.assertEqual(items["老抽"]["qty_text"], "1 勺 + 适量")
-        for nm in ("蒜蓉", "葱末", "八角", "盐", "白糖"):
+        # 蒜蓉→蒜、葱末→葱（与可乐鸡翅的 1 根葱合并）
+        self.assertEqual(items["蒜"]["qty_text"], "适量")
+        self.assertEqual(items["葱"]["qty_text"], "1 根 + 适量")
+        for nm in ("八角", "盐", "白糖"):
             self.assertIn(nm, items)
             self.assertEqual(items[nm]["qty_text"], "适量")
         self.assertEqual(items["长条茄子"]["qty_text"], "4 个")
         self.assertNotIn("生抽，老抽，料酒", items)
         self.assertNotIn("盐，白糖", items)
+
+    def test_normalize_detail_ingredients_covers_all_patterns(self):
+        cases = [
+            ({"name": "生抽1", "amount": "勺"}, {"name": "生抽", "amount": "1勺"}),
+            ({"name": "盐4", "amount": "克"}, {"name": "盐", "amount": "4克"}),
+            ({"name": "酱油0.5", "amount": "勺"}, {"name": "酱油", "amount": "0.5勺"}),
+            ({"name": "细砂糖1", "amount": "20克"}, {"name": "细砂糖", "amount": "20克"}),
+            ({"name": "盐", "amount": "克"}, {"name": "盐", "amount": "适量"}),
+            ({"name": "1.花椒", "amount": "2克"}, {"name": "花椒", "amount": "2克"}),
+            ({"name": "60克左右的鸡蛋", "amount": "1只"}, {"name": "鸡蛋", "amount": "1只"}),
+            ({"name": "生抽", "amount": "小半勺"}, {"name": "生抽", "amount": "0.25勺"}),
+            ({"name": "老抽", "amount": "大半勺"}, {"name": "老抽", "amount": "0.75勺"}),
+            ({"name": "盐", "amount": "1勺半"}, {"name": "盐", "amount": "1.5勺"}),
+            ({"name": "青红椒", "amount": "各1个"}, {"name": "青红椒", "amount": "1个"}),
+            ({"name": "花椒", "amount": "十几粒"}, {"name": "花椒", "amount": "15粒"}),
+            ({"name": "姜", "amount": "1小块"}, {"name": "姜", "amount": "1小块"}),
+            ({"name": "盐", "amount": "根据个人口味"}, {"name": "盐", "amount": "适量"}),
+            ({"name": "胡椒粉（或五香粉）", "amount": "可选"},
+             {"name": "胡椒粉", "amount": "适量"}),
+            ({"name": "主材料：", "amount": "👇"}, None),
+            ({"name": "少许盐", "amount": "5克"}, {"name": "盐", "amount": "5克"}),
+            ({"name": "五花肉", "amount": "500克左右"}, {"name": "五花肉", "amount": "500克左右"}),
+        ]
+        for raw, want in cases:
+            got = J.normalize_detail_ingredients([raw])
+            if want is None:
+                self.assertEqual(got, [], raw)
+            else:
+                self.assertEqual(got, [want], raw)
+        # 拼成文本行后，汇总解析能把数量算进对应的食材
+        pairs = J.normalize_detail_ingredients([{"name": "生抽1", "amount": "勺"},
+                                                {"name": "盐4", "amount": "克"}])
+        lines = J.detail_lines_from_ingredients(pairs)
+        self.assertEqual(lines, ["1勺生抽", "4克盐"])
 
     def test_alias_and_orphan_unit_merge(self):
         dishes = [
