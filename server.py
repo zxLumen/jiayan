@@ -10,6 +10,7 @@ import gzip
 import json
 import os
 import re
+import secrets
 import sqlite3
 import sys
 import threading
@@ -482,14 +483,26 @@ CREATE TABLE IF NOT EXISTS recipes (
   xcf_id TEXT,
   image TEXT DEFAULT '',
   detail_json TEXT,
-  adapted_from INTEGER
+  adapted_from INTEGER,
+  owner_uid TEXT,
+  owner_event_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_recipes_source ON recipes(source);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
   date TEXT DEFAULT '',
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  owner_uid TEXT,
+  invite_token TEXT
+);
+CREATE TABLE IF NOT EXISTS event_members (
+  event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+  uid TEXT NOT NULL,
+  nickname TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
+  joined_at TEXT NOT NULL,
+  PRIMARY KEY (event_id, uid)
 );
 CREATE TABLE IF NOT EXISTS event_dishes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -562,9 +575,20 @@ def import_corpus(conn: sqlite3.Connection, path: str) -> int:
 def _migrate(conn: sqlite3.Connection):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(recipes)")}
     for col, ddl in (("xcf_id", "TEXT"), ("image", "TEXT DEFAULT ''"), ("detail_json", "TEXT"),
-                     ("adapted_from", "INTEGER")):
+                     ("adapted_from", "INTEGER"), ("owner_uid", "TEXT"),
+                     ("owner_event_id", "INTEGER")):
         if col not in cols:
             conn.execute(f"ALTER TABLE recipes ADD COLUMN {col} {ddl}")
+    ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+    for col, ddl in (("owner_uid", "TEXT"), ("invite_token", "TEXT")):
+        if col not in ecols:
+            conn.execute(f"ALTER TABLE events ADD COLUMN {col} {ddl}")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_invite_token"
+                 " ON events(invite_token)")
+    # 给旧家宴补邀请 token（旧数据无归属，只能凭邀请链接加入）
+    for r in conn.execute("SELECT id FROM events WHERE invite_token IS NULL OR invite_token=''").fetchall():
+        conn.execute("UPDATE events SET invite_token=? WHERE id=?",
+                     (secrets.token_urlsafe(9), r["id"]))
     # xcf_id 允许多个同名语料条目共用同一份下厨房详情（全量图文后不再唯一）
     conn.execute("DROP INDEX IF EXISTS idx_recipes_xcf_id")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_xcf_id_nu ON recipes(xcf_id)")
@@ -839,9 +863,6 @@ def init_db():
                 print(f"[jiayan] imported {ne} enriched xiachufang recipes (images+detail)"
                       f" in {time.time()-t0:.2f}s", flush=True)
     conn.execute("SELECT COUNT(*) c FROM events")
-    if conn.execute("SELECT COUNT(*) c FROM events").fetchone()["c"] == 0:
-        conn.execute("INSERT INTO events(name,date,created_at) VALUES(?,?,?)",
-                     ("周末家宴", date.today().isoformat(), _now()))
     conn.commit()
     conn.close()
 
@@ -1070,8 +1091,8 @@ def _all_rows(conn: sqlite3.Connection) -> list[dict]:
         with _enriched_lock:
             if _enriched_cache is None:
                 rows = conn.execute(
-                    "SELECT id, source, name, dish, author, search_blob, image, detail_json"
-                    " FROM recipes").fetchall()
+                    "SELECT id, source, name, dish, author, search_blob, image, detail_json,"
+                    " owner_event_id FROM recipes").fetchall()
                 _enriched_cache = [dict(r) for r in rows]
     return _enriched_cache
 
@@ -1193,9 +1214,11 @@ def _hydrate_results(conn, ids: list, limit: int) -> list[dict]:
     return out
 
 
-def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
+def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20,
+                   allowed_events=None) -> list[dict]:
     q = (q or "").strip()[:40]
     limit = max(1, min(limit, MAX_LIMIT))
+    allowed = set(allowed_events or [])
     if not q:
         out, seen = [], set()
         for nm in SAMPLE_NAMES:
@@ -1230,13 +1253,15 @@ def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[di
         res = _hydrate_results(conn, ids, limit)
         if res:
             return res
-    # 2) 本地全文兜底（离线目录 + 家人投稿）
-    return _search_local_fallback(conn, q, limit)
+    # 2) 本地全文兜底（离线目录 + 本人家宴的家人投稿）
+    return _search_local_fallback(conn, q, limit, allowed)
 
 
-def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20) -> list[dict]:
+def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20,
+                           allowed_events=None) -> list[dict]:
     q = (q or "").strip()[:40]
     limit = max(1, min(limit, MAX_LIMIT))
+    allowed = set(allowed_events or [])
     if not q:
         out, seen = [], set()
         for nm in SAMPLE_NAMES:
@@ -1244,7 +1269,8 @@ def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20) ->
                 "SELECT * FROM recipes WHERE name=?"
                 " ORDER BY (detail_json IS NOT NULL) DESC, source='local' DESC, id ASC LIMIT 1",
                 (nm,)).fetchone()
-            if r and r["id"] not in seen:
+            if r and r["id"] not in seen and (
+                    r["source"] == "xcf" or r["owner_event_id"] in allowed):
                 seen.add(r["id"])
                 out.append(r)
         if len(out) < 12:
@@ -1280,6 +1306,8 @@ def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20) ->
     token_info = [(t, _bigrams(t)) for t in tokens]
     scored = []
     for r in _all_rows(conn):
+        if r["source"] == "local" and r.get("owner_event_id") not in allowed:
+            continue
         blob = r["search_blob"] or ""
         name = (r["name"] or "").lower()
         dish = (r["dish"] or "").lower()
@@ -1402,11 +1430,45 @@ def list_dishes(conn, event_id: int) -> list[dict]:
     return out
 
 
-def event_payload(conn, event_id: int) -> dict:
+def get_member(conn, event_id: int, uid: str):
+    if not uid:
+        return None
+    return conn.execute("SELECT * FROM event_members WHERE event_id=? AND uid=?",
+                        (event_id, uid)).fetchone()
+
+
+def my_events(conn, uid: str):
+    if not uid:
+        return []
+    return conn.execute(
+        "SELECT e.id, e.name, e.date, e.created_at, m.nickname, m.role"
+        " FROM event_members m JOIN events e ON e.id=m.event_id"
+        " WHERE m.uid=? ORDER BY e.id DESC", (uid,)).fetchall()
+
+
+def my_event_ids(conn, uid: str) -> list[int]:
+    if not uid:
+        return []
+    return [r["event_id"] for r in conn.execute(
+        "SELECT event_id FROM event_members WHERE uid=?", (uid,)).fetchall()]
+
+
+def event_payload(conn, event_id: int, uid: str) -> dict:
     ev = get_event_or_404(conn, event_id)
+    member = get_member(conn, event_id, uid)
     dishes = list_dishes(conn, event_id)
-    events = [dict(r) for r in conn.execute("SELECT * FROM events ORDER BY id DESC")]
-    return {"event": dict(ev), "events": events, "dishes": dishes}
+    events = [{"id": r["id"], "name": r["name"], "date": r["date"], "role": r["role"]}
+              for r in my_events(conn, uid)]
+    ev_public = {"id": ev["id"], "name": ev["name"], "date": ev["date"],
+                 "created_at": ev["created_at"]}
+    if member:
+        ev_public.update({"role": member["role"], "nickname": member["nickname"],
+                          "invite_token": ev["invite_token"] if member["role"] == "owner" else "",
+                          "member_count": conn.execute(
+                              "SELECT COUNT(*) c FROM event_members WHERE event_id=?",
+                              (event_id,)).fetchone()["c"]})
+    return {"event": ev_public, "events": events, "dishes": dishes,
+            "me": {"uid": uid, "nickname": member["nickname"] if member else ""}}
 
 
 def aggregate_event(conn, event_id: int, with_checks: bool = False) -> dict:
@@ -1464,6 +1526,27 @@ class Handler(BaseHTTPRequestHandler):
         sys.stdout.flush()
 
     # -- helpers
+    def _uid(self, create: bool = False) -> str | None:
+        """访客标识：HttpOnly Cookie jy_uid（32 位 hex）。"""
+        if getattr(self, "_uid_val", None):
+            return self._uid_val
+        raw = self.headers.get("Cookie") or ""
+        m = re.search(r"(?:^|;\s*)jy_uid=([a-f0-9]{32})(?:;|$)", raw)
+        if m:
+            self._uid_val = m.group(1)
+            return self._uid_val
+        if create:
+            self._uid_val = secrets.token_hex(16)
+            self._cookie_uid = self._uid_val
+            return self._uid_val
+        return None
+
+    def _require_member(self, conn, eid: int):
+        uid = self._uid(False)
+        if not uid:
+            return None, None
+        return get_member(conn, eid, uid), uid
+
     def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None):
         hdrs = {
             "Content-Type": ctype,
@@ -1473,6 +1556,9 @@ class Handler(BaseHTTPRequestHandler):
             "Cache-Control": "no-store",
         }
         hdrs.update(extra or {})
+        ck = getattr(self, "_cookie_uid", None)
+        if ck:
+            hdrs["Set-Cookie"] = f"jy_uid={ck}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"
         self.send_response(status)
         for k, v in hdrs.items():
             self.send_header(k, v)
@@ -1551,6 +1637,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str):
         try:
+            # 每个请求重新解析访客 cookie：Caddy 到上游是 keep-alive，Handler 实例会复用，
+            # 绝不能把上一个请求的 uid 缓存留在 self 上（会串号/泄露）。
+            self._uid_val = None
+            self._cookie_uid = None
             ensure_db()
             u = urlparse(self.path)
             path = unquote(u.path)
@@ -1581,21 +1671,48 @@ class Handler(BaseHTTPRequestHandler):
                                         "app_search_queries": nq})
             if method == "GET" and path == "/api/state":
                 conn = connect()
+                uid = self._uid(True)
                 eid = _int((qs.get("event_id") or [None])[0])
-                if eid is None or not get_event_or_404(conn, eid):
-                    row = conn.execute("SELECT id FROM events ORDER BY id DESC LIMIT 1").fetchone()
-                    eid = row["id"] if row else None
-                payload = event_payload(conn, eid)
+                if eid is not None and not get_member(conn, eid, uid):
+                    eid = None
+                if eid is None:
+                    mine = my_events(conn, uid)
+                    eid = mine[0]["id"] if mine else None
+                if eid is None:
+                    payload = {"event": None, "events": [], "dishes": [],
+                               "me": {"uid": uid, "nickname": ""}}
+                else:
+                    payload = event_payload(conn, eid, uid)
                 payload["version"] = VERSION
                 payload["corpus_count"] = conn.execute(
                     "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
                 conn.close()
                 return self._json(200, payload)
+
+            m = re.match(r"^/api/invite/([A-Za-z0-9_-]{4,64})$", path)
+            if method == "GET" and m:
+                conn = connect()
+                ev = conn.execute("SELECT * FROM events WHERE invite_token=?", (m.group(1),)).fetchone()
+                if not ev:
+                    conn.close()
+                    return self._err(404, "邀请链接无效或已失效")
+                owner = conn.execute(
+                    "SELECT nickname FROM event_members WHERE event_id=? AND role='owner'"
+                    " ORDER BY joined_at ASC LIMIT 1", (ev["id"],)).fetchone()
+                nmem = conn.execute("SELECT COUNT(*) c FROM event_members WHERE event_id=?",
+                                    (ev["id"],)).fetchone()["c"]
+                conn.close()
+                return self._json(200, {"event_name": ev["name"], "date": ev["date"],
+                                        "owner_nickname": owner["nickname"] if owner else "",
+                                        "member_count": nmem})
+
             if method == "GET" and path == "/api/recipes/search":
                 q = (qs.get("q") or [""])[0]
                 limit = _int((qs.get("limit") or [20])[0]) or 20
+                uid = self._uid(True)
                 conn = connect()
-                res = search_recipes(conn, q, limit)
+                allowed = set(my_event_ids(conn, uid))
+                res = search_recipes(conn, q, limit, allowed_events=allowed)
                 conn.close()
                 return self._json(200, {"q": q, "count": len(res), "results": res})
 
@@ -1606,9 +1723,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not r:
                     conn.close()
                     return self._err(404, "食谱不存在")
+                uid = self._uid(False)
+                if r["source"] == "local":
+                    mem = get_member(conn, r["owner_event_id"], uid)
+                    if not mem:
+                        conn.close()
+                        return self._err(404, "食谱不存在")
                 out = _row_recipe_brief(r)
                 eid = _int((qs.get("event_id") or [None])[0])
-                out["in_event"] = bool(eid and conn.execute(
+                out["in_event"] = bool(eid and get_member(conn, eid, uid) and conn.execute(
                     "SELECT 1 FROM event_dishes WHERE event_id=? AND recipe_id=?",
                     (eid, r["id"])).fetchone())
                 conn.close()
@@ -1616,8 +1739,14 @@ class Handler(BaseHTTPRequestHandler):
 
             if method == "GET" and path == "/api/recipes/recent":
                 conn = connect()
-                rows = conn.execute(
-                    "SELECT * FROM recipes WHERE source='local' ORDER BY id DESC LIMIT 20").fetchall()
+                uid = self._uid(False)
+                eids = my_event_ids(conn, uid)
+                rows = []
+                if eids:
+                    ph = ",".join("?" * len(eids))
+                    rows = conn.execute(
+                        f"SELECT * FROM recipes WHERE source='local' AND owner_event_id IN ({ph})"
+                        " ORDER BY id DESC LIMIT 20", eids).fetchall()
                 conn.close()
                 return self._json(200, {"results": [_row_recipe_brief(r) for r in rows]})
 
@@ -1625,9 +1754,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and m:
                 conn = connect()
                 eid = int(m.group(1))
-                if not get_event_or_404(conn, eid):
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
                     conn.close()
-                    return self._err(404, "聚会不存在")
+                    return self._err(403, "没有权限访问这个家宴")
                 agg = aggregate_event(conn, eid, with_checks=False)
                 conn.close()
                 return self._json(200, agg)
@@ -1636,9 +1766,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and m:
                 conn = connect()
                 eid = int(m.group(1))
-                if not get_event_or_404(conn, eid):
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
                     conn.close()
-                    return self._err(404, "聚会不存在")
+                    return self._err(403, "没有权限访问这个家宴")
                 agg = aggregate_event(conn, eid, with_checks=True)
                 conn.close()
                 return self._json(200, agg)
@@ -1647,9 +1778,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and m:
                 conn = connect()
                 eid = int(m.group(1))
-                if not get_event_or_404(conn, eid):
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
                     conn.close()
-                    return self._err(404, "聚会不存在")
+                    return self._err(403, "没有权限访问这个家宴")
                 text, _ = export_shopping_text(conn, eid)
                 conn.close()
                 return self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
@@ -1658,16 +1790,75 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._body_json()
                 name = self._clean_str(data.get("name"), 30)
                 dt = self._clean_str(data.get("date"), 10)
+                nickname = self._clean_str(data.get("nickname"), 16)
                 if not name:
                     return self._err(400, "聚会名称不能为空")
+                if not nickname:
+                    return self._err(400, "请先起一个昵称")
                 if dt and not re.match(r"^\d{4}-\d{2}-\d{2}$", dt):
                     return self._err(400, "日期格式应为 YYYY-MM-DD")
+                uid = self._uid(True)
                 conn = connect()
-                cur = conn.execute("INSERT INTO events(name,date,created_at) VALUES(?,?,?)",
-                                   (name, dt, _now()))
-                conn.commit()
+                token = secrets.token_urlsafe(9)
+                cur = conn.execute(
+                    "INSERT INTO events(name,date,created_at,owner_uid,invite_token)"
+                    " VALUES(?,?,?,?,?)", (name, dt, _now(), uid, token))
                 eid = cur.lastrowid
-                payload = event_payload(conn, eid)
+                conn.execute(
+                    "INSERT INTO event_members(event_id,uid,nickname,role,joined_at)"
+                    " VALUES(?,?,?,?,?)", (eid, uid, nickname, "owner", _now()))
+                conn.commit()
+                payload = event_payload(conn, eid, uid)
+                conn.close()
+                return self._json(200, payload)
+
+            if method == "POST" and path == "/api/join":
+                data = self._body_json()
+                token = self._clean_str(data.get("token"), 64)
+                nickname = self._clean_str(data.get("nickname"), 16)
+                if not nickname:
+                    return self._err(400, "请先起一个昵称")
+                if not token:
+                    return self._err(400, "邀请链接无效")
+                uid = self._uid(True)
+                conn = connect()
+                ev = conn.execute("SELECT * FROM events WHERE invite_token=?", (token,)).fetchone()
+                if not ev:
+                    conn.close()
+                    return self._err(404, "邀请链接无效或已失效")
+                existing = get_member(conn, ev["id"], uid)
+                if existing:
+                    conn.execute("UPDATE event_members SET nickname=? WHERE event_id=? AND uid=?",
+                                 (nickname, ev["id"], uid))
+                else:
+                    role = "member"
+                    # 旧家宴没有归属人：第一个凭邀请链接加入的人成为创建人
+                    if not ev["owner_uid"]:
+                        role = "owner"
+                        conn.execute("UPDATE events SET owner_uid=? WHERE id=?", (uid, ev["id"]))
+                    conn.execute(
+                        "INSERT INTO event_members(event_id,uid,nickname,role,joined_at)"
+                        " VALUES(?,?,?,?,?)", (ev["id"], uid, nickname, role, _now()))
+                conn.commit()
+                payload = event_payload(conn, ev["id"], uid)
+                conn.close()
+                return self._json(200, payload)
+
+            m = re.match(r"^/api/events/(\d+)/invite/rotate$", path)
+            if method == "POST" and m:
+                eid = int(m.group(1))
+                conn = connect()
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
+                    conn.close()
+                    return self._err(403, "没有权限访问这个家宴")
+                if mem["role"] != "owner":
+                    conn.close()
+                    return self._err(403, "只有创建人可以重置邀请链接")
+                token = secrets.token_urlsafe(9)
+                conn.execute("UPDATE events SET invite_token=? WHERE id=?", (token, eid))
+                conn.commit()
+                payload = event_payload(conn, eid, uid)
                 conn.close()
                 return self._json(200, payload)
 
@@ -1689,18 +1880,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(400, "至少填 1 条食材（每行一条，如：500克五花肉）")
                 if not (0.25 <= servings <= 50):
                     return self._err(400, "份数需在 0.25–50 之间")
+                uid = self._uid(False)
+                if not uid or eid is None:
+                    return self._err(403, "请先创建或加入家宴")
                 conn = connect()
-                if eid is None or not get_event_or_404(conn, eid):
-                    row = conn.execute("SELECT id FROM events ORDER BY id DESC LIMIT 1").fetchone()
-                    eid = row["id"] if row else None
-                    if eid is None:
-                        conn.close()
-                        return self._err(400, "请先创建聚会")
+                mem = get_member(conn, eid, uid)
+                if not mem:
+                    conn.close()
+                    return self._err(403, "没有权限访问这个家宴")
                 orig = None
                 if src_id:
-                    orig = conn.execute("SELECT id, name, image FROM recipes WHERE id=?",
-                                        (src_id,)).fetchone()
-                    if not orig:
+                    orig = conn.execute(
+                        "SELECT id, name, image, source, owner_event_id FROM recipes WHERE id=?",
+                        (src_id,)).fetchone()
+                    if not orig or (orig["source"] == "local"
+                                    and not get_member(conn, orig["owner_event_id"], uid)):
                         conn.close()
                         return self._err(404, "原食谱不存在")
                 desc = self._clean_str(data.get("description"), 200)
@@ -1709,20 +1903,21 @@ class Handler(BaseHTTPRequestHandler):
                 blob = " ".join([name, desc, author, " ".join(ings), " ".join(steps)]).lower()[:4000]
                 cur = conn.execute(
                     "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
-                    "search_blob,created_at,image,adapted_from)"
-                    " VALUES('local',?,?,?,?,?,?,?,?,?,?)",
+                    "search_blob,created_at,image,adapted_from,owner_uid,owner_event_id)"
+                    " VALUES('local',?,?,?,?,?,?,?,?,?,?,?,?)",
                     (name, "", desc, author,
                      json.dumps(ings, ensure_ascii=False),
                      json.dumps(steps, ensure_ascii=False), blob, _now(),
-                     (orig["image"] or "") if orig else "", orig["id"] if orig else None))
+                     (orig["image"] or "") if orig else "", orig["id"] if orig else None,
+                     uid, eid))
                 rid = cur.lastrowid
                 conn.execute(
                     "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
                     " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
                     " servings=excluded.servings, added_by=excluded.added_by",
-                    (eid, rid, servings, self._clean_str(data.get("added_by"), 20, author) or author, _now()))
+                    (eid, rid, servings, mem["nickname"], _now()))
                 conn.commit()
-                payload = event_payload(conn, eid)
+                payload = event_payload(conn, eid, uid)
                 conn.close()
                 _invalidate_cache()
                 return self._json(200, {"recipe_id": rid, **payload})
@@ -1738,21 +1933,23 @@ class Handler(BaseHTTPRequestHandler):
                     servings = 1
                 if not (0.25 <= servings <= 50):
                     return self._err(400, "份数需在 0.25–50 之间")
-                added_by = self._clean_str(data.get("added_by"), 20, "家人") or "家人"
                 conn = connect()
-                if not get_event_or_404(conn, eid):
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
                     conn.close()
-                    return self._err(404, "聚会不存在")
-                if not rid or not conn.execute("SELECT 1 FROM recipes WHERE id=?", (rid,)).fetchone():
+                    return self._err(403, "没有权限访问这个家宴")
+                rec = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone() if rid else None
+                if not rec or (rec["source"] == "local"
+                               and not get_member(conn, rec["owner_event_id"], uid)):
                     conn.close()
                     return self._err(404, "食谱不存在")
                 conn.execute(
                     "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
                     " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
                     " servings=excluded.servings, added_by=excluded.added_by",
-                    (eid, rid, servings, added_by, _now()))
+                    (eid, rid, servings, mem["nickname"], _now()))
                 conn.commit()
-                payload = event_payload(conn, eid)
+                payload = event_payload(conn, eid, uid)
                 conn.close()
                 return self._json(200, payload)
 
@@ -1764,10 +1961,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     conn.close()
                     return self._err(404, "菜品不存在")
+                mem, uid = self._require_member(conn, row["event_id"])
+                if not mem:
+                    conn.close()
+                    return self._err(403, "没有权限访问这个家宴")
                 if method == "DELETE":
                     conn.execute("DELETE FROM event_dishes WHERE id=?", (did,))
                     conn.commit()
-                    payload = event_payload(conn, row["event_id"])
+                    payload = event_payload(conn, row["event_id"], uid)
                     conn.close()
                     return self._json(200, payload)
                 if method == "POST":
@@ -1782,7 +1983,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self._err(400, "份数需在 0.25–50 之间")
                     conn.execute("UPDATE event_dishes SET servings=? WHERE id=?", (servings, did))
                     conn.commit()
-                    payload = event_payload(conn, row["event_id"])
+                    payload = event_payload(conn, row["event_id"], uid)
                     conn.close()
                     return self._json(200, payload)
 
@@ -1795,9 +1996,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not key:
                     return self._err(400, "缺少 item key")
                 conn = connect()
-                if not get_event_or_404(conn, eid):
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
                     conn.close()
-                    return self._err(404, "聚会不存在")
+                    return self._err(403, "没有权限访问这个家宴")
                 if checked:
                     conn.execute(
                         "INSERT INTO shopping_checks(event_id,item_key,checked,updated_at) VALUES(?,?,1,?)"
@@ -1814,9 +2016,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST" and m:
                 eid = int(m.group(1))
                 conn = connect()
-                if not get_event_or_404(conn, eid):
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
                     conn.close()
-                    return self._err(404, "聚会不存在")
+                    return self._err(403, "没有权限访问这个家宴")
                 conn.execute("DELETE FROM shopping_checks WHERE event_id=?", (eid,))
                 conn.commit()
                 agg = aggregate_event(conn, eid, with_checks=True)

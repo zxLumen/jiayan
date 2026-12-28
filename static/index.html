@@ -116,6 +116,8 @@ textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 
 #toast.show{opacity:.94;transform:translateX(-50%) translateY(0)}
 footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
 @media(max-width:480px){.brand small{display:none}.tab{font-size:13px}}
+.me-nick{font-size:12px;color:var(--muted);max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.inp.full{width:100%;padding:9px 10px;font-size:14px}
 </style>
 </head>
 <body>
@@ -124,9 +126,10 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
     <div class="top">
       <div class="brand">家宴<small>家庭聚会食谱</small></div>
       <div class="eventbox">
-        <select id="eventSel" title="切换聚会"></select>
-        <button class="btn ghost" id="newEventBtn" title="新建聚会">＋</button>
-        <input class="inp nick" id="nick" maxlength="12" placeholder="我的名字" title="你的名字（本机保存）">
+        <select id="eventSel" title="切换家宴"></select>
+        <button class="btn ghost" id="newEventBtn" title="新建家宴">＋</button>
+        <button class="btn ghost" id="inviteBtn" title="邀请家人加入" style="display:none">邀请</button>
+        <span id="meNick" class="me-nick"></span>
       </div>
     </div>
     <div class="tabs">
@@ -137,7 +140,28 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
     </div>
   </div>
 </header>
+<div class="wrap"><div id="invitePanel" class="panel" style="display:none"></div></div>
 <main class="wrap">
+  <section id="onboard" style="display:none">
+    <div class="formcard" id="joinCard" style="display:none">
+      <div style="font-weight:700;font-size:18px">你被邀请加入家宴</div>
+      <div class="hint" id="inviteInfo" style="margin:4px 0 10px"></div>
+      <label class="fl">给自己起个昵称 *</label>
+      <input class="inp full" id="joinNick" maxlength="16" placeholder="如：小王">
+      <div style="margin-top:14px"><button class="btn primary" id="joinBtn">加入家宴</button></div>
+    </div>
+    <div class="formcard" id="createCard">
+      <div style="font-weight:700;font-size:18px">开一桌自己的家宴</div>
+      <div class="hint" style="margin:2px 0 4px">每位访客的家宴互相隔离；创建后可生成邀请链接，家人打开链接、起个昵称即可加入，一起点菜 / 汇总食材 / 采购。</div>
+      <label class="fl">我的昵称 *</label>
+      <input class="inp full" id="c-nick" maxlength="16" placeholder="如：刘子祥">
+      <label class="fl">家宴名称 *</label>
+      <input class="inp full" id="c-name" maxlength="30" placeholder="如：2027 年夜饭">
+      <label class="fl">日期 <span>可选</span></label>
+      <input class="inp full" id="c-date" type="date">
+      <div style="margin-top:14px"><button class="btn primary" id="createBtn">创建家宴</button></div>
+    </div>
+  </section>
   <section id="tab-search" class="active">
     <div class="searchbar">
       <input id="q" placeholder="搜下厨房菜谱：红烧肉 / 番茄 / 鸡翅…" autocomplete="off">
@@ -195,13 +219,13 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
 const $ = s => document.querySelector(s);
 const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const SAMPLE = ["红烧肉","番茄炒蛋","可乐鸡翅","清蒸鲈鱼","糖醋排骨","麻婆豆腐","宫保鸡丁","酸辣土豆丝","蒜蓉西兰花","紫菜蛋花汤"];
-const state = {event:null, events:[], dishes:[], corpus:0, searchResults:[], expanded:{}};
+const state = {event:null, events:[], dishes:[], me:{uid:'',nickname:''}, corpus:0, searchResults:[], expanded:{}};
 let curEventId = null;
+let activeTab = 'search';
+let pendingInvite = new URLSearchParams(location.search).get('invite') || '';
 
 function toast(msg){ const t=$('#toast'); t.textContent=msg; t.classList.add('show'); clearTimeout(t._t); t._t=setTimeout(()=>t.classList.remove('show'),1800); }
-function nick(){ return ($('#nick').value||'').trim() || '家人'; }
-$('#nick').value = localStorage.getItem('jiayan_nick') || '';
-$('#nick').addEventListener('change', ()=>{ localStorage.setItem('jiayan_nick', $('#nick').value.trim()); });
+function nick(){ return (state.me && state.me.nickname) || '家人'; }
 
 async function api(path, opts){
   const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{}));
@@ -214,12 +238,59 @@ async function api(path, opts){
 async function loadState(eventId){
   const q = eventId ? ('?event_id='+eventId) : '';
   const d = await api('/api/state'+q);
-  state.event = d.event; state.events = d.events; state.dishes = d.dishes;
+  state.event = d.event; state.events = d.events || []; state.dishes = d.dishes || [];
+  state.me = d.me || {uid:'', nickname:''};
   state.corpus = d.corpus_count || 0;
   curEventId = d.event ? d.event.id : null;
+  if (pendingInvite) { await showJoinCard(); return; }
+  if (!state.event) { showOnboarding(); return; }
+  enterApp();
+}
+
+function showOnboarding(){
+  $('#onboard').style.display = 'block';
+  document.querySelector('.tabs').style.display = 'none';
+  $('#invitePanel').style.display = 'none';
+  document.querySelectorAll('main > section').forEach(s=>s.classList.remove('active'));
+  $('#joinCard').style.display = 'none';
+  $('#createCard').style.display = 'block';
+  $('#meNick').textContent = ''; $('#inviteBtn').style.display = 'none';
+  $('#c-nick').value = ''; $('#c-name').value = '';
+  $('#c-date').value = new Date().toISOString().slice(0,10);
+}
+
+async function showJoinCard(){
+  $('#onboard').style.display = 'block';
+  document.querySelector('.tabs').style.display = 'none';
+  $('#invitePanel').style.display = 'none';
+  document.querySelectorAll('main > section').forEach(s=>s.classList.remove('active'));
+  $('#createCard').style.display = 'none';
+  $('#joinCard').style.display = 'block';
+  $('#inviteInfo').textContent = '加载邀请信息…';
+  try{
+    const info = await api('/api/invite/'+encodeURIComponent(pendingInvite));
+    $('#inviteInfo').innerHTML = `邀请你加入 <b>「${esc(info.event_name)}」</b>${info.owner_nickname?` · 创建人 ${esc(info.owner_nickname)}`:''} · 已有 ${info.member_count} 人`;
+    $('#joinNick').value = '';
+  }catch(err){
+    pendingInvite = '';
+    history.replaceState({}, '', '/');
+    if (state.event) enterApp(); else { showOnboarding(); toast('邀请链接无效或已失效'); }
+  }
+}
+
+function enterApp(){
+  $('#onboard').style.display = 'none';
+  document.querySelector('.tabs').style.display = '';
+  document.querySelectorAll('main > section').forEach(s=>s.classList.remove('active'));
+  document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
+  activeTab = 'search';
+  document.querySelector('.tab[data-tab="search"]').classList.add('active');
+  $('#tab-search').classList.add('active');
+  $('#meNick').textContent = state.me.nickname || '';
+  $('#inviteBtn').style.display = (state.event && state.event.role === 'owner') ? '' : 'none';
+  $('#invitePanel').style.display = 'none';
   renderEvents(); renderMenu(); renderCorpusHint();
-  if(activeTab==='agg') loadAgg();
-  if(activeTab==='shop') loadShop();
+  if (!state.searchResults.length) doSearch();
 }
 
 function renderEvents(){
@@ -227,13 +298,13 @@ function renderEvents(){
   sel.innerHTML = state.events.map(e => `<option value="${e.id}" ${e.id===curEventId?'selected':''}>${esc(e.name)}${e.date?' · '+esc(e.date):''}</option>`).join('');
 }
 function renderCorpusHint(){
-  $('#corpusHint').textContent = `已收录下厨房菜谱 ${state.corpus.toLocaleString()} 条 · 当前家宴：${state.event?state.event.name:''}（${state.dishes.length} 道菜）`;
+  if (!state.event) return;
+  $('#corpusHint').textContent = `已收录下厨房菜谱 ${state.corpus.toLocaleString()} 条 · 当前家宴：${state.event.name}（${state.dishes.length} 道菜）`;
 }
 
-let activeTab = 'search';
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', ()=>{
   document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));
-  document.querySelectorAll('section').forEach(s=>s.classList.remove('active'));
+  document.querySelectorAll('main > section').forEach(s=>s.classList.remove('active'));
   btn.classList.add('active');
   activeTab = btn.dataset.tab;
   $('#tab-'+activeTab).classList.add('active');
@@ -243,27 +314,90 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
 }));
 
 $('#eventSel').addEventListener('change', e => { loadState(+e.target.value); });
+
+/* ---- 访客昵称 / 创建 / 加入 ---- */
+$('#createBtn').addEventListener('click', async ()=>{
+  const nickname = $('#c-nick').value.trim();
+  const name = $('#c-name').value.trim();
+  const dt = $('#c-date').value;
+  if(!nickname){ toast('请先起一个昵称'); $('#c-nick').focus(); return; }
+  if(!name){ toast('请填家宴名称'); $('#c-name').focus(); return; }
+  const btn = $('#createBtn'); btn.disabled = true;
+  try{
+    const d = await api('/api/events', {method:'POST', body: JSON.stringify({name, date: dt, nickname})});
+    pendingInvite = ''; await loadState(d.event.id); toast('已创建家宴：'+d.event.name);
+  }catch(err){ toast(err.message); }
+  btn.disabled = false;
+});
+$('#joinBtn').addEventListener('click', async ()=>{
+  const nickname = $('#joinNick').value.trim();
+  if(!nickname){ toast('请先起一个昵称'); $('#joinNick').focus(); return; }
+  const btn = $('#joinBtn'); btn.disabled = true;
+  try{
+    const d = await api('/api/join', {method:'POST', body: JSON.stringify({token: pendingInvite, nickname})});
+    pendingInvite = '';
+    history.replaceState({}, '', '/');
+    await loadState(d.event.id);
+    toast('已加入家宴：'+d.event.name);
+  }catch(err){ toast(err.message); }
+  btn.disabled = false;
+});
+
 $('#newEventBtn').addEventListener('click', () => {
   const box = document.createElement('div');
   box.className = 'panel';
   box.innerHTML = `<div class="row">
-      <input class="inp" id="ne-name" placeholder="聚会名称，如：年夜饭" maxlength="30">
+      <input class="inp" id="ne-name" placeholder="家宴名称，如：年夜饭" maxlength="30">
       <input class="inp" id="ne-date" type="date" style="flex:0 0 140px">
+      <input class="inp" id="ne-nick" placeholder="我的昵称" maxlength="16" style="flex:0 0 110px">
       <button class="btn primary" id="ne-ok">创建</button>
       <button class="btn" id="ne-cancel">取消</button>
     </div>`;
   const topbar = document.querySelector('.top');
   topbar.parentNode.insertBefore(box, topbar.nextSibling);
   box.querySelector('#ne-date').value = new Date().toISOString().slice(0,10);
+  box.querySelector('#ne-nick').value = state.me.nickname || '';
   box.querySelector('#ne-name').focus();
   const close = ()=>box.remove();
   box.querySelector('#ne-cancel').onclick = close;
   box.querySelector('#ne-ok').onclick = async ()=>{
     const name = box.querySelector('#ne-name').value.trim();
-    if(!name){ toast('先填聚会名称'); return; }
+    const nickname = box.querySelector('#ne-nick').value.trim();
+    if(!name){ toast('先填家宴名称'); return; }
+    if(!nickname){ toast('请填你的昵称'); return; }
     try{
-      const d = await api('/api/events', {method:'POST', body: JSON.stringify({name, date: box.querySelector('#ne-date').value})});
-      close(); await loadState(d.event.id); toast('已创建聚会：'+d.event.name);
+      const d = await api('/api/events', {method:'POST', body: JSON.stringify({name, date: box.querySelector('#ne-date').value, nickname})});
+      close(); await loadState(d.event.id); toast('已创建家宴：'+d.event.name);
+    }catch(err){ toast(err.message); }
+  };
+});
+
+/* ---- 邀请链接（创建人） ---- */
+$('#inviteBtn').addEventListener('click', async ()=>{
+  const panel = $('#invitePanel');
+  if (panel.style.display === 'block'){ panel.style.display='none'; return; }
+  if (!state.event || !state.event.invite_token){ toast('只有创建人可以生成邀请链接'); return; }
+  const url = location.origin + '/?invite=' + state.event.invite_token;
+  panel.innerHTML = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <input class="inp" id="inviteUrl" readonly value="${esc(url)}" style="flex:1;min-width:220px;font-size:13px">
+      <button class="btn primary" id="copyInvite">复制链接</button>
+      <button class="btn" id="rotateInvite">重置链接</button>
+    </div>
+    <div class="hint" style="margin:6px 0 0">家人用手机打开链接、起个昵称就能加入这个家宴；重置后旧链接失效（已加入的家人不受影响）。</div>`;
+  panel.style.display = 'block';
+  panel.querySelector('#copyInvite').onclick = async ()=>{
+    const inp = panel.querySelector('#inviteUrl');
+    inp.select();
+    try{ await navigator.clipboard.writeText(inp.value); toast('邀请链接已复制'); }
+    catch(e){ document.execCommand('copy'); toast('邀请链接已复制'); }
+  };
+  panel.querySelector('#rotateInvite').onclick = async ()=>{
+    if(!confirm('重置邀请链接？旧链接会立即失效（已加入的家人不受影响）。')) return;
+    try{
+      const d = await api('/api/events/'+curEventId+'/invite/rotate', {method:'POST', body:'{}'});
+      state.event = d.event; state.events = d.events; state.dishes = d.dishes;
+      panel.style.display='none'; $('#inviteBtn').click();
+      toast('邀请链接已重置');
     }catch(err){ toast(err.message); }
   };
 });
@@ -601,7 +735,7 @@ $('#copyShop').addEventListener('click', async ()=>{
 });
 
 /* init */
-loadState().then(()=>{ doSearch(); }).catch(err=>{ toast(err.message); });
+loadState().catch(err=>{ toast(err.message); });
 })();
 </script>
 </body>

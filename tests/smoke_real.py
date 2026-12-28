@@ -2,6 +2,7 @@
 """真语料冒烟：起一个独立临时库实例，真实走一遍 搜索->加菜->提交->汇总->采购。"""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,11 +15,20 @@ PORT = int(os.environ.get("SMOKE_PORT", "8102"))
 BASE = f"http://127.0.0.1:{PORT}"
 
 
+_COOKIE = [None]
+
+
 def call(method, path, body=None, raw=False):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(BASE + path, data=data, method=method,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if _COOKIE[0]:
+        headers["Cookie"] = "jy_uid=" + _COOKIE[0]
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers)
     with urllib.request.urlopen(req, timeout=10) as r:
+        sc = r.headers.get("Set-Cookie") or ""
+        m = re.search(r"jy_uid=([a-f0-9]{32})", sc)
+        if m:
+            _COOKIE[0] = m.group(1)
         b = r.read()
         return r.status, (b.decode() if raw else json.loads(b))
 
@@ -62,13 +72,16 @@ def main():
         print(f"search 12 queries: p50={lat[len(lat)//2]:.1f}ms max={lat[-1]:.1f}ms")
         print("top1:", json.dumps(top1, ensure_ascii=False))
 
+        # 1.5) 访客创建自己的家宴（必须带昵称）
+        st, state = call("POST", "/api/events",
+                         {"name": "周末家宴", "date": "2026-12-27", "nickname": "小刘"})
+        assert st == 200 and state["event"]["role"] == "owner"
+        eid = state["event"]["id"]
         # 2) 选两道真菜谱加入家宴
         st, res = call("GET", "/api/recipes/search?q=" + urllib.parse.quote("红烧肉") + "&limit=20")
         hsr = next(x for x in res["results"] if "红烧肉" in x["name"])
         st, det = call("GET", f"/api/recipes/{hsr['id']}")
         print("picked:", det["name"], "| ings:", len(det["ingredients"]), "steps:", len(det["steps"]))
-        st, state = call("GET", "/api/state")
-        eid = state["event"]["id"]
         st, d = call("POST", f"/api/events/{eid}/dishes",
                      {"recipe_id": hsr["id"], "servings": 1, "added_by": "小刘"})
         assert st == 200

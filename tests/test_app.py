@@ -2,6 +2,7 @@
 """家宴测试：食材解析 / 汇总 / HTTP 全链路（零依赖 unittest）。"""
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -251,23 +252,35 @@ class ApiTest(unittest.TestCase):
         cls.port = cls.httpd.server_address[1]
         cls.th = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.th.start()
+        cls.uid = None
 
     @classmethod
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def call(self, method, path, body=None, raw=False):
+    def raw_call(self, method, path, body=None, raw=False, uid=None):
         url = f"http://127.0.0.1:{self.port}{path}"
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(url, data=data, method=method,
-                                     headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if uid:
+            headers["Cookie"] = f"jy_uid={uid}"
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req) as r:
                 b = r.read()
-                return r.status, (b.decode() if raw else json.loads(b))
+                sc = r.headers.get("Set-Cookie") or ""
+                m = re.search(r"jy_uid=([a-f0-9]{32})", sc)
+                new_uid = m.group(1) if m else uid
+                return r.status, (b.decode() if raw else json.loads(b)), new_uid
         except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
+            return e.code, json.loads(e.read()), uid
+
+    def call(self, method, path, body=None, raw=False):
+        st, data, uid = self.raw_call(method, path, body, raw, type(self).uid)
+        if uid:
+            type(self).uid = uid
+        return st, data
 
     def test_1_health_and_state(self):
         st, d = self.call("GET", "/healthz")
@@ -275,30 +288,43 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(d["ok"])
         st, d = self.call("GET", "/api/state")
         self.assertEqual(st, 200)
-        self.assertEqual(d["event"]["name"], "周末家宴")
+        # 新访客：没有任何家宴，拿到匿名 uid cookie
+        self.assertIsNone(d["event"])
+        self.assertEqual(d["events"], [])
         self.assertEqual(d["dishes"], [])
+        self.assertTrue(self.uid and len(self.uid) == 32)
+        self.assertEqual(d["me"]["uid"], self.uid)
         st, html = self.call("GET", "/", raw=True)
         self.assertEqual(st, 200)
         self.assertIn("家宴", html)
 
     def test_2_submit_recipe_and_menu(self):
-        st, d = self.call("GET", "/api/state")
+        st, d = self.call("POST", "/api/events",
+                          {"name": "测试宴", "date": "2026-12-30", "nickname": "小王"})
+        self.assertEqual(st, 200)
         eid = d["event"]["id"]
+        self.assertEqual(d["event"]["role"], "owner")
+        self.assertEqual(d["event"]["nickname"], "小王")
+        self.assertTrue(d["event"]["invite_token"])
         st, d = self.call("POST", "/api/recipes", {
             "event_id": eid, "name": "外婆红烧肉", "author": "小王", "servings": 2,
             "ingredients": ["500克五花肉", "适量盐"], "steps": ["焯水", "炖 1 小时"]})
         self.assertEqual(st, 200)
         self.assertEqual(len(d["dishes"]), 1)
         rid = d["recipe_id"]
+        self.assertEqual(d["dishes"][0]["added_by"], "小王")
         # 重复加同一道菜 → 覆盖份数不重复
-        st, d = self.call("POST", f"/api/events/{eid}/dishes", {"recipe_id": rid, "servings": 1, "added_by": "小李"})
+        st, d = self.call("POST", f"/api/events/{eid}/dishes",
+                          {"recipe_id": rid, "servings": 1, "added_by": "小李"})
         self.assertEqual(st, 200)
         self.assertEqual(len(d["dishes"]), 1)
         self.assertEqual(d["dishes"][0]["servings"], 1)
+        self.assertEqual(d["dishes"][0]["added_by"], "小王")  # 服务端用成员昵称
         # 本地投稿可被检索到
-        st, r = self.call("GET", "/api/recipes/search?q=" + urllib.parse.quote("红烧肉"))
+        st, r = self.call("GET", "/api/recipes/search?q=" + urllib.parse.quote("外婆红烧肉"))
         self.assertEqual(st, 200)
-        self.assertTrue(any(x["name"] == "外婆红烧肉" and x["source"] == "local" for x in r["results"]))
+        self.assertTrue(any(x["name"] == "外婆红烧肉" and x["source"] == "local"
+                            for x in r["results"]))
         # 调份数 & 删除
         did = d["dishes"][0]["dish_id"]
         st, d = self.call("POST", f"/api/event_dishes/{did}", {"servings": 2})
@@ -307,7 +333,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(d["dishes"], [])
 
     def test_3_full_flow_aggregate_and_shopping(self):
-        st, d = self.call("POST", "/api/events", {"name": "年夜饭", "date": "2026-12-31"})
+        st, d = self.call("POST", "/api/events",
+                          {"name": "年夜饭", "date": "2026-12-31", "nickname": "小李"})
         eid = d["event"]["id"]
         st, d = self.call("POST", "/api/recipes", {
             "event_id": eid, "name": "红烧肉", "author": "妈", "servings": 1,
@@ -323,7 +350,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(agg["stats"]["dishes"], 2)
 
         # 采购勾选持久化
-        st, d = self.call("POST", f"/api/events/{eid}/shopping/toggle", {"key": "五花肉", "checked": True})
+        st, d = self.call("POST", f"/api/events/{eid}/shopping/toggle",
+                          {"key": "五花肉", "checked": True})
         self.assertEqual(st, 200)
         self.assertEqual(d["stats"]["checked"], 1)
         st, d = self.call("GET", f"/api/events/{eid}/shopping")
@@ -347,8 +375,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(st, 400)
         st, d = self.call("POST", "/api/recipes", {"name": "空食材", "ingredients": []})
         self.assertEqual(st, 400)
-        st, d = self.call("POST", "/api/events/99999/shopping/toggle", {"key": "x|mass", "checked": True})
-        self.assertEqual(st, 404)
+        st, d = self.call("POST", "/api/events/99999/shopping/toggle", {"key": "x", "checked": True})
+        self.assertEqual(st, 403)
         st, d = self.call("GET", "/api/recipes/999999")
         self.assertEqual(st, 404)
         st, d = self.call("GET", "/api/nope")
@@ -395,7 +423,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(det["detail"]["rating"], "8.9")
 
         # 4) 编辑后加入家宴：生成自家版本（local），保留来源、图片，修改后的食材生效
-        st, state = self.call("POST", "/api/events", {"name": "图文宴", "date": "2026-12-28"})
+        st, state = self.call("POST", "/api/events",
+                              {"name": "图文宴", "date": "2026-12-28", "nickname": "小刘"})
         eid = state["event"]["id"]
         st, d = self.call("POST", "/api/recipes", {
             "event_id": eid, "name": "我家少油红烧肉", "author": "小王", "servings": 1,
@@ -426,9 +455,10 @@ class ApiTest(unittest.TestCase):
         old = J.STATIC_IMG_DIR
         J.STATIC_IMG_DIR = imgdir
         try:
+            st, _, _ = self.raw_call("GET", "/img/xcf/900001/cover.webp", raw=True, uid=self.uid)
+            self.assertEqual(st, 200)
             req = urllib.request.Request(f"http://127.0.0.1:{self.port}/img/xcf/900001/cover.webp")
             with urllib.request.urlopen(req) as resp:
-                self.assertEqual(resp.status, 200)
                 self.assertEqual(resp.headers.get("Content-Type"), "image/webp")
                 self.assertTrue(resp.read().startswith(b"RIFF"))
             st, d = self.call("GET", "/img/xcf/900001/nope.webp")
@@ -437,7 +467,6 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(st, 404)
         finally:
             J.STATIC_IMG_DIR = old
-
 
     def test_6_fresh_catalog_migration_and_app_search(self):
         d = tempfile.mkdtemp(prefix="jiayan-fresh-")
@@ -503,6 +532,7 @@ class ApiTest(unittest.TestCase):
             "SELECT id FROM recipes WHERE xcf_id='900002'").fetchone()["id"]
         conn.execute("INSERT OR REPLACE INTO app_search(q, ids) VALUES(?, ?)",
                      ("西红柿炒鸡蛋", json.dumps([id_900002])))
+        conn.commit()
         J._invalidate_cache()
         res4 = J.search_recipes(conn, "西红柿炒蛋", 20)
         self.assertEqual([r["name"] for r in res4], ["新版可乐鸡翅"])
@@ -510,11 +540,92 @@ class ApiTest(unittest.TestCase):
         res5 = J.search_recipes(conn, "图文烧肉", 20)
         self.assertTrue(any(r["name"] == "图文红烧肉" for r in res5), res5)
         st, h = self.call("GET", "/healthz")
-        self.assertEqual(h["app_search_queries"], 2)
+        self.assertEqual(h["app_search_queries"], 3)
         self.assertEqual(J.import_fresh_catalog(conn, appsearch_path=appsearch_path,
                                                 catalog_path=catalog_path,
                                                 details_path=details_path), 0)
         conn.close()
+
+    def test_7_isolation_invite_and_nickname(self):
+        # B 新访客：无 cookie → 自动发 uid，看不到 A 的任何家宴
+        st, d, uid_b = self.raw_call("GET", "/api/state", uid=None)
+        self.assertEqual(st, 200)
+        self.assertIsNone(d["event"])
+        self.assertEqual(d["events"], [])
+        self.assertTrue(uid_b and len(uid_b) == 32)
+        # 创建家宴必须带昵称
+        st, err, _ = self.raw_call("POST", "/api/events", {"name": "野外宴"}, uid=uid_b)
+        self.assertEqual(st, 400)
+        self.assertIn("昵称", err["error"])
+        # B 无权访问 A 的家宴
+        st, st_a = self.call("GET", "/api/state")
+        eid_a = st_a["event"]["id"]
+        for path in (f"/api/events/{eid_a}/ingredients", f"/api/events/{eid_a}/shopping",
+                     f"/api/events/{eid_a}/shopping/export"):
+            st, _, _ = self.raw_call("GET", path, uid=uid_b)
+            self.assertEqual(st, 403, path)
+        st, _, _ = self.raw_call("POST", f"/api/events/{eid_a}/dishes",
+                                 {"recipe_id": 1, "servings": 1}, uid=uid_b)
+        self.assertEqual(st, 403)
+        st, _, _ = self.raw_call("POST", "/api/recipes",
+                                 {"event_id": eid_a, "name": "x", "ingredients": ["500克五花肉"]},
+                                 uid=uid_b)
+        self.assertEqual(st, 403)
+        # 家宴列表看不到 A 的家宴
+        st, st_b, _ = self.raw_call("GET", "/api/state", uid=uid_b)
+        self.assertIsNone(st_b["event"])
+        self.assertEqual(st_b["events"], [])
+        # B 的搜索看不到 A 的家人投稿（我家少油红烧肉，属于 A 的图文宴）
+        st, sr_b, _ = self.raw_call(
+            "GET", "/api/recipes/search?q=" + urllib.parse.quote("我家少油红烧肉"), uid=uid_b)
+        self.assertNotIn("我家少油红烧肉", [x["name"] for x in sr_b["results"]])
+        st, sr_a = self.call(
+            "GET", "/api/recipes/search?q=" + urllib.parse.quote("我家少油红烧肉"))
+        self.assertIn("我家少油红烧肉", [x["name"] for x in sr_a["results"]])
+        # A 创建私密家宴 → 得到邀请 token；B 通过链接加入（要昵称）
+        st, created = self.call("POST", "/api/events",
+                                {"name": "私密家宴", "date": "2027-01-01", "nickname": "A主人"})
+        eid_new = created["event"]["id"]
+        self.assertEqual(created["event"]["role"], "owner")
+        token = created["event"]["invite_token"]
+        self.assertTrue(token)
+        st, info, _ = self.raw_call("GET", f"/api/invite/{token}", uid=None)
+        self.assertEqual(st, 200)
+        self.assertEqual(info["event_name"], "私密家宴")
+        st, _, _ = self.raw_call("POST", "/api/join", {"token": token, "nickname": ""}, uid=uid_b)
+        self.assertEqual(st, 400)
+        st, joined, _ = self.raw_call("POST", "/api/join",
+                                      {"token": token, "nickname": "B家人"}, uid=uid_b)
+        self.assertEqual(st, 200)
+        self.assertEqual(joined["event"]["id"], eid_new)
+        self.assertEqual(joined["event"]["role"], "member")
+        self.assertEqual([x["id"] for x in joined["events"]], [eid_new])
+        self.assertEqual(joined["event"]["invite_token"], "")
+        # 加入后可访问家宴，可以用成员昵称加菜
+        st, _, _ = self.raw_call("GET", f"/api/events/{eid_new}/shopping", uid=uid_b)
+        self.assertEqual(st, 200)
+        conn = J.connect()
+        cat = conn.execute(
+            "SELECT id FROM recipes WHERE source='xcf' AND detail_json IS NOT NULL LIMIT 1").fetchone()
+        conn.close()
+        st, added, _ = self.raw_call("POST", f"/api/events/{eid_new}/dishes",
+                                     {"recipe_id": cat["id"], "servings": 1}, uid=uid_b)
+        self.assertEqual(st, 200)
+        self.assertEqual(added["dishes"][0]["added_by"], "B家人")
+        # 成员不能重置邀请链接；owner 可以，旧链接失效
+        st, _, _ = self.raw_call("POST", f"/api/events/{eid_new}/invite/rotate", {}, uid=uid_b)
+        self.assertEqual(st, 403)
+        st, rot = self.call("POST", f"/api/events/{eid_new}/invite/rotate", {})
+        new_token = rot["event"]["invite_token"]
+        self.assertNotEqual(new_token, token)
+        st, _, _ = self.raw_call("POST", "/api/join", {"token": token, "nickname": "丙"},
+                                 uid="c" * 32)
+        self.assertEqual(st, 404)
+        st, d3, _ = self.raw_call("POST", "/api/join",
+                                  {"token": new_token, "nickname": "丙"}, uid="c" * 32)
+        self.assertEqual(st, 200)
+        self.assertEqual(d3["event"]["id"], eid_new)
+        self.assertEqual(d3["event"]["role"], "member")
 
 
 import urllib.parse  # noqa: E402
