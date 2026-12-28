@@ -15,7 +15,7 @@ import sqlite3
 import sys
 import threading
 import time
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
@@ -44,7 +44,10 @@ FRESH_DETAILS = os.environ.get(
     "JIAYAN_FRESH_DETAILS", os.path.join(ROOT, "data", "fresh", "details_all.jsonl.gz")
 )
 STATIC_INDEX = os.path.join(ROOT, "static", "index.html")
+STATIC_ADMIN = os.path.join(ROOT, "static", "admin.html")
 STATIC_IMG_DIR = os.path.join(ROOT, "static", "img")
+ADMIN_USER = os.environ.get("JIAYAN_ADMIN_USER", "admin")
+ADMIN_PASS = os.environ.get("JIAYAN_ADMIN_PASS", "demo123")
 HOST = os.environ.get("JIAYAN_HOST", "127.0.0.1")
 PORT = int(os.environ.get("JIAYAN_PORT", "8101"))
 MAX_BODY = 64 * 1024
@@ -525,6 +528,31 @@ CREATE TABLE IF NOT EXISTS app_search (
   q TEXT PRIMARY KEY,
   ids TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS visitors (
+  uid TEXT PRIMARY KEY,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  last_ip TEXT DEFAULT '',
+  last_ua TEXT DEFAULT '',
+  nickname TEXT DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts TEXT NOT NULL,
+  uid TEXT DEFAULT '',
+  nickname TEXT DEFAULT '',
+  action TEXT NOT NULL,
+  event_id INTEGER,
+  detail TEXT DEFAULT '',
+  ip TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_uid ON audit_log(uid);
+CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_log(event_id);
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  token TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
 """
 
 
@@ -589,6 +617,42 @@ def _migrate(conn: sqlite3.Connection):
     for r in conn.execute("SELECT id FROM events WHERE invite_token IS NULL OR invite_token=''").fetchall():
         conn.execute("UPDATE events SET invite_token=? WHERE id=?",
                      (secrets.token_urlsafe(9), r["id"]))
+    # 回填访客表：把早于管理后台就存在的成员/投稿人补进 visitors
+    conn.execute(
+        "INSERT INTO visitors(uid, first_seen, last_seen, last_ip, last_ua, nickname)"
+        " SELECT uid, MIN(joined_at), MAX(joined_at), '', '', MAX(nickname)"
+        " FROM event_members GROUP BY uid"
+        " ON CONFLICT(uid) DO UPDATE SET"
+        " first_seen=CASE WHEN excluded.first_seen < visitors.first_seen"
+        "   THEN excluded.first_seen ELSE visitors.first_seen END,"
+        " last_seen=CASE WHEN excluded.last_seen > visitors.last_seen"
+        "   THEN excluded.last_seen ELSE visitors.last_seen END,"
+        " nickname=CASE WHEN visitors.nickname='' THEN excluded.nickname"
+        "   ELSE visitors.nickname END")
+    conn.execute(
+        "INSERT OR IGNORE INTO visitors(uid, first_seen, last_seen, last_ip, last_ua, nickname)"
+        " SELECT owner_uid, MIN(created_at), MAX(created_at), '', '', MAX(author)"
+        " FROM recipes WHERE owner_uid IS NOT NULL AND owner_uid!='' GROUP BY owner_uid")
+    # 一次性回填：管理后台之前发生的创建/加入/加菜 补成历史操作记录
+    if not conn.execute("SELECT 1 FROM meta WHERE k='audit_backfill_v1'").fetchone():
+        for m in conn.execute(
+                "SELECT m.event_id, m.uid, m.nickname, m.role, m.joined_at, e.name"
+                " FROM event_members m JOIN events e ON e.id=m.event_id").fetchall():
+            act = "event_create" if m["role"] == "owner" else "event_join"
+            conn.execute(
+                "INSERT INTO audit_log(ts,uid,nickname,action,event_id,detail,ip)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (m["joined_at"], m["uid"], m["nickname"], act, m["event_id"],
+                 f"历史回填：{'创建' if m['role'] == 'owner' else '加入'}家宴「{m['name']}」", ""))
+        for d in conn.execute(
+                "SELECT d.event_id, d.added_by, d.servings, d.created_at, r.name"
+                " FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id").fetchall():
+            conn.execute(
+                "INSERT INTO audit_log(ts,uid,nickname,action,event_id,detail,ip)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (d["created_at"], "", d["added_by"] or "", "dish_add", d["event_id"],
+                 f"历史回填：加入「{d['name']}」×{float(d['servings']):g} 份", ""))
+        conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES('audit_backfill_v1','1')")
     # xcf_id 允许多个同名语料条目共用同一份下厨房详情（全量图文后不再唯一）
     conn.execute("DROP INDEX IF EXISTS idx_recipes_xcf_id")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_xcf_id_nu ON recipes(xcf_id)")
@@ -1547,6 +1611,51 @@ class Handler(BaseHTTPRequestHandler):
             return None, None
         return get_member(conn, eid, uid), uid
 
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For") or ""
+        if xff:
+            return xff.split(",")[0].strip()[:64]
+        return (self.client_address[0] if self.client_address else "")[:64]
+
+    def _touch_visitor(self, conn, uid: str, nickname: str = ""):
+        if not uid:
+            return
+        now = _now()
+        conn.execute(
+            "INSERT INTO visitors(uid,first_seen,last_seen,last_ip,last_ua,nickname)"
+            " VALUES(?,?,?,?,?,?) ON CONFLICT(uid) DO UPDATE SET"
+            " last_seen=excluded.last_seen, last_ip=excluded.last_ip,"
+            " last_ua=excluded.last_ua,"
+            " nickname=CASE WHEN excluded.nickname!='' THEN excluded.nickname"
+            " ELSE visitors.nickname END",
+            (uid, now, now, self._client_ip(),
+             (self.headers.get("User-Agent") or "")[:200], nickname or ""))
+
+    def _audit(self, conn, uid: str, action: str, event_id=None, detail: str = "",
+               nickname: str = ""):
+        now = _now()
+        if uid:
+            self._touch_visitor(conn, uid, nickname)
+        conn.execute(
+            "INSERT INTO audit_log(ts,uid,nickname,action,event_id,detail,ip)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (now, uid or "", nickname or "", action, event_id, (detail or "")[:500],
+             self._client_ip()))
+
+    def _admin_token(self) -> str | None:
+        raw = self.headers.get("Cookie") or ""
+        m = re.search(r"(?:^|;\s*)jy_admin=([A-Za-z0-9_-]{16,64})(?:;|$)", raw)
+        return m.group(1) if m else None
+
+    def _require_admin(self, conn):
+        tok = self._admin_token()
+        if not tok:
+            return None
+        row = conn.execute("SELECT * FROM admin_sessions WHERE token=?", (tok,)).fetchone()
+        if not row or row["expires_at"] < _now():
+            return None
+        return row
+
     def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None):
         hdrs = {
             "Content-Type": ctype,
@@ -1556,12 +1665,20 @@ class Handler(BaseHTTPRequestHandler):
             "Cache-Control": "no-store",
         }
         hdrs.update(extra or {})
+        cookies = []
         ck = getattr(self, "_cookie_uid", None)
         if ck:
-            hdrs["Set-Cookie"] = f"jy_uid={ck}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax"
+            cookies.append(f"jy_uid={ck}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax")
+        ck2 = getattr(self, "_cookie_admin", None)
+        if ck2 == "":
+            cookies.append("jy_admin=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        elif ck2:
+            cookies.append(f"jy_admin={ck2}; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax")
         self.send_response(status)
         for k, v in hdrs.items():
             self.send_header(k, v)
+        for c in cookies:
+            self.send_header("Set-Cookie", c)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -1641,12 +1758,22 @@ class Handler(BaseHTTPRequestHandler):
             # 绝不能把上一个请求的 uid 缓存留在 self 上（会串号/泄露）。
             self._uid_val = None
             self._cookie_uid = None
+            self._cookie_admin = None
             ensure_db()
             u = urlparse(self.path)
             path = unquote(u.path)
             qs = parse_qs(u.query)
             if method == "GET" and path in ("/", "/index.html"):
                 with open(STATIC_INDEX, "rb") as f:
+                    html = f.read()
+                return self._send(200, html, "text/html; charset=utf-8", {
+                    "Content-Security-Policy":
+                        "default-src 'self'; img-src 'self' data:; "
+                        "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                        "base-uri 'none'; frame-ancestors 'self'",
+                })
+            if method == "GET" and path in ("/admin", "/admin/"):
+                with open(STATIC_ADMIN, "rb") as f:
                     html = f.read()
                 return self._send(200, html, "text/html; charset=utf-8", {
                     "Content-Security-Policy":
@@ -1686,6 +1813,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload["version"] = VERSION
                 payload["corpus_count"] = conn.execute(
                     "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
+                self._touch_visitor(conn, uid, payload.get("me", {}).get("nickname", ""))
+                conn.commit()
                 conn.close()
                 return self._json(200, payload)
 
@@ -1807,6 +1936,8 @@ class Handler(BaseHTTPRequestHandler):
                 conn.execute(
                     "INSERT INTO event_members(event_id,uid,nickname,role,joined_at)"
                     " VALUES(?,?,?,?,?)", (eid, uid, nickname, "owner", _now()))
+                self._audit(conn, uid, "event_create", eid,
+                            f"创建家宴「{name}」（{dt or '未定日期'}），昵称 {nickname}", nickname)
                 conn.commit()
                 payload = event_payload(conn, eid, uid)
                 conn.close()
@@ -1839,6 +1970,8 @@ class Handler(BaseHTTPRequestHandler):
                     conn.execute(
                         "INSERT INTO event_members(event_id,uid,nickname,role,joined_at)"
                         " VALUES(?,?,?,?,?)", (ev["id"], uid, nickname, role, _now()))
+                self._audit(conn, uid, "event_join", ev["id"],
+                            f"凭邀请链接加入，昵称 {nickname}（{role}）", nickname)
                 conn.commit()
                 payload = event_payload(conn, ev["id"], uid)
                 conn.close()
@@ -1857,6 +1990,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(403, "只有创建人可以重置邀请链接")
                 token = secrets.token_urlsafe(9)
                 conn.execute("UPDATE events SET invite_token=? WHERE id=?", (token, eid))
+                self._audit(conn, uid, "invite_rotate", eid, "重置邀请链接", mem["nickname"])
                 conn.commit()
                 payload = event_payload(conn, eid, uid)
                 conn.close()
@@ -1916,6 +2050,9 @@ class Handler(BaseHTTPRequestHandler):
                     " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
                     " servings=excluded.servings, added_by=excluded.added_by",
                     (eid, rid, servings, mem["nickname"], _now()))
+                self._audit(conn, uid, "recipe_submit", eid,
+                            f"投稿「{name}」{len(ings)} 样食材"
+                            + (f"（改编自 #{orig['id']}）" if orig else ""), mem["nickname"])
                 conn.commit()
                 payload = event_payload(conn, eid, uid)
                 conn.close()
@@ -1948,6 +2085,8 @@ class Handler(BaseHTTPRequestHandler):
                     " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
                     " servings=excluded.servings, added_by=excluded.added_by",
                     (eid, rid, servings, mem["nickname"], _now()))
+                self._audit(conn, uid, "dish_add", eid,
+                            f"加入「{rec['name']}」×{servings:g} 份", mem["nickname"])
                 conn.commit()
                 payload = event_payload(conn, eid, uid)
                 conn.close()
@@ -1965,8 +2104,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not mem:
                     conn.close()
                     return self._err(403, "没有权限访问这个家宴")
+                rn = conn.execute("SELECT name FROM recipes WHERE id=?",
+                                  (row["recipe_id"],)).fetchone()
+                rname = rn["name"] if rn else f"#{row['recipe_id']}"
                 if method == "DELETE":
                     conn.execute("DELETE FROM event_dishes WHERE id=?", (did,))
+                    self._audit(conn, uid, "dish_remove", row["event_id"],
+                                f"移出「{rname}」", mem["nickname"])
                     conn.commit()
                     payload = event_payload(conn, row["event_id"], uid)
                     conn.close()
@@ -1982,6 +2126,8 @@ class Handler(BaseHTTPRequestHandler):
                         conn.close()
                         return self._err(400, "份数需在 0.25–50 之间")
                     conn.execute("UPDATE event_dishes SET servings=? WHERE id=?", (servings, did))
+                    self._audit(conn, uid, "dish_servings", row["event_id"],
+                                f"「{rname}」份数改为 {servings:g} 份", mem["nickname"])
                     conn.commit()
                     payload = event_payload(conn, row["event_id"], uid)
                     conn.close()
@@ -2007,6 +2153,8 @@ class Handler(BaseHTTPRequestHandler):
                         (eid, key, _now()))
                 else:
                     conn.execute("DELETE FROM shopping_checks WHERE event_id=? AND item_key=?", (eid, key))
+                self._audit(conn, uid, "shopping_toggle", eid,
+                            f"{key} {'已买' if checked else '取消已买'}", mem["nickname"])
                 conn.commit()
                 agg = aggregate_event(conn, eid, with_checks=True)
                 conn.close()
@@ -2021,10 +2169,225 @@ class Handler(BaseHTTPRequestHandler):
                     conn.close()
                     return self._err(403, "没有权限访问这个家宴")
                 conn.execute("DELETE FROM shopping_checks WHERE event_id=?", (eid,))
+                self._audit(conn, uid, "shopping_reset", eid, "清空采购勾选", mem["nickname"])
                 conn.commit()
                 agg = aggregate_event(conn, eid, with_checks=True)
                 conn.close()
                 return self._json(200, agg)
+
+            # ---------------- 管理后台 API ----------------
+            if method == "POST" and path == "/api/admin/login":
+                data = self._body_json()
+                username = self._clean_str(data.get("username"), 40)
+                password = str(data.get("password") or "")
+                conn = connect()
+                if not (secrets.compare_digest(username, ADMIN_USER) and
+                        secrets.compare_digest(password, ADMIN_PASS)):
+                    self._audit(conn, "admin", "admin_login_fail", None,
+                                f"登录失败：用户名 {username}")
+                    conn.commit()
+                    conn.close()
+                    time.sleep(0.3)
+                    return self._err(401, "账号或密码错误")
+                token = secrets.token_urlsafe(24)
+                now = datetime.now()
+                conn.execute(
+                    "INSERT INTO admin_sessions(token,created_at,expires_at) VALUES(?,?,?)",
+                    (token, now.strftime("%Y-%m-%d %H:%M:%S"),
+                     (now + timedelta(days=7)).strftime("%Y-%m-%d %H:%M:%S")))
+                self._audit(conn, "admin", "admin_login_ok", None, f"管理员登录：{username}")
+                conn.commit()
+                conn.close()
+                self._cookie_admin = token
+                return self._json(200, {"ok": True, "username": username})
+
+            if method == "POST" and path == "/api/admin/logout":
+                conn = connect()
+                tok = self._admin_token()
+                if tok:
+                    conn.execute("DELETE FROM admin_sessions WHERE token=?", (tok,))
+                    conn.commit()
+                conn.close()
+                self._cookie_admin = ""
+                return self._json(200, {"ok": True})
+
+            if path.startswith("/api/admin/"):
+                conn = connect()
+                if not self._require_admin(conn):
+                    conn.close()
+                    return self._err(401, "请先登录管理后台")
+
+                if method == "GET" and path == "/api/admin/overview":
+                    c = conn
+                    today = datetime.now().strftime("%Y-%m-%d")
+                    recent = [dict(r) for r in c.execute(
+                        "SELECT a.id,a.ts,a.uid,a.nickname,a.action,a.event_id,a.detail,a.ip,"
+                        " e.name AS event_name FROM audit_log a"
+                        " LEFT JOIN events e ON e.id=a.event_id"
+                        " ORDER BY a.id DESC LIMIT 20")]
+                    out = {
+                        "visitors": c.execute("SELECT COUNT(*) c FROM visitors").fetchone()["c"],
+                        "events": c.execute("SELECT COUNT(*) c FROM events").fetchone()["c"],
+                        "members": c.execute("SELECT COUNT(*) c FROM event_members").fetchone()["c"],
+                        "local_recipes": c.execute(
+                            "SELECT COUNT(*) c FROM recipes WHERE source='local'").fetchone()["c"],
+                        "audit": c.execute("SELECT COUNT(*) c FROM audit_log").fetchone()["c"],
+                        "xcf_recipes": c.execute(
+                            "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"],
+                        "today_actions": c.execute(
+                            "SELECT COUNT(*) c FROM audit_log WHERE ts LIKE ?",
+                            (today + "%",)).fetchone()["c"],
+                        "recent": recent,
+                    }
+                    conn.close()
+                    return self._json(200, out)
+
+                if method == "GET" and path == "/api/admin/visitors":
+                    limit = min(_int((qs.get("limit") or [200])[0]) or 200, 500)
+                    rows = conn.execute(
+                        "SELECT v.uid, v.nickname, v.first_seen, v.last_seen, v.last_ip, v.last_ua,"
+                        " (SELECT GROUP_CONCAT(DISTINCT m.nickname) FROM event_members m"
+                        "   WHERE m.uid=v.uid) AS member_nicks,"
+                        " (SELECT COUNT(*) FROM event_members m WHERE m.uid=v.uid AND m.role='owner') AS owned,"
+                        " (SELECT COUNT(*) FROM event_members m WHERE m.uid=v.uid) AS joined,"
+                        " (SELECT COUNT(*) FROM recipes r WHERE r.owner_uid=v.uid) AS recipes_cnt,"
+                        " (SELECT COUNT(*) FROM audit_log a WHERE a.uid=v.uid) AS actions_cnt"
+                        " FROM visitors v ORDER BY v.last_seen DESC, v.first_seen DESC LIMIT ?",
+                        (limit,)).fetchall()
+                    conn.close()
+                    return self._json(200, {"count": len(rows), "items": [dict(r) for r in rows]})
+
+                m = re.match(r"^/api/admin/visitors/([a-f0-9]{32})$", path)
+                if method == "GET" and m:
+                    uid2 = m.group(1)
+                    v = conn.execute("SELECT * FROM visitors WHERE uid=?", (uid2,)).fetchone()
+                    if not v:
+                        conn.close()
+                        return self._err(404, "访客不存在")
+                    memberships = [dict(r) for r in conn.execute(
+                        "SELECT e.id, e.name, e.date, e.created_at, m.role, m.nickname, m.joined_at"
+                        " FROM event_members m JOIN events e ON e.id=m.event_id"
+                        " WHERE m.uid=? ORDER BY m.joined_at", (uid2,))]
+                    created = [dict(r) for r in conn.execute(
+                        "SELECT id, name, date, created_at, invite_token FROM events"
+                        " WHERE owner_uid=? ORDER BY id DESC", (uid2,))]
+                    recipes = [dict(r) for r in conn.execute(
+                        "SELECT id, name, author, description, created_at, owner_event_id,"
+                        " ingredients, steps FROM recipes WHERE owner_uid=? ORDER BY id DESC",
+                        (uid2,))]
+                    for r in recipes:
+                        try:
+                            r["ingredients"] = json.loads(r["ingredients"])
+                            r["steps_count"] = len(json.loads(r["steps"] or "[]"))
+                        except Exception:
+                            r["steps_count"] = 0
+                        r.pop("steps", None)
+                    acts = [dict(r) for r in conn.execute(
+                        "SELECT a.id,a.ts,a.action,a.event_id,a.detail,a.ip, e.name AS event_name"
+                        " FROM audit_log a LEFT JOIN events e ON e.id=a.event_id"
+                        " WHERE a.uid=? ORDER BY a.id DESC LIMIT 100", (uid2,))]
+                    conn.close()
+                    return self._json(200, {"visitor": dict(v), "memberships": memberships,
+                                            "created_events": created, "recipes": recipes,
+                                            "audit": acts})
+
+                if method == "GET" and path == "/api/admin/events":
+                    rows = conn.execute(
+                        "SELECT e.id, e.name, e.date, e.created_at, e.owner_uid, e.invite_token,"
+                        " (SELECT COUNT(*) FROM event_members m WHERE m.event_id=e.id) AS members,"
+                        " (SELECT COUNT(*) FROM event_dishes d WHERE d.event_id=e.id) AS dishes,"
+                        " (SELECT COUNT(*) FROM recipes r WHERE r.owner_event_id=e.id"
+                        "   AND r.source='local') AS local_recipes,"
+                        " (SELECT nickname FROM event_members m WHERE m.event_id=e.id"
+                        "   AND m.role='owner' ORDER BY joined_at LIMIT 1) AS owner_nickname"
+                        " FROM events e ORDER BY e.id DESC").fetchall()
+                    conn.close()
+                    return self._json(200, {"count": len(rows), "items": [dict(r) for r in rows]})
+
+                m = re.match(r"^/api/admin/events/(\d+)$", path)
+                if method == "GET" and m:
+                    eid2 = int(m.group(1))
+                    ev = conn.execute("SELECT * FROM events WHERE id=?", (eid2,)).fetchone()
+                    if not ev:
+                        conn.close()
+                        return self._err(404, "家宴不存在")
+                    members = [dict(r) for r in conn.execute(
+                        "SELECT uid, nickname, role, joined_at FROM event_members"
+                        " WHERE event_id=? ORDER BY joined_at", (eid2,))]
+                    dishes = [dict(r) for r in conn.execute(
+                        "SELECT d.id, d.servings, d.added_by, d.created_at, r.id AS recipe_id,"
+                        " r.name, r.source, r.xcf_id FROM event_dishes d"
+                        " JOIN recipes r ON r.id=d.recipe_id WHERE d.event_id=?"
+                        " ORDER BY d.id", (eid2,))]
+                    recipes = [dict(r) for r in conn.execute(
+                        "SELECT id, name, author, created_at, owner_uid, ingredients FROM recipes"
+                        " WHERE owner_event_id=? AND source='local' ORDER BY id DESC", (eid2,))]
+                    for r in recipes:
+                        try:
+                            r["ingredients"] = json.loads(r["ingredients"])
+                        except Exception:
+                            r["ingredients"] = []
+                    acts = [dict(r) for r in conn.execute(
+                        "SELECT a.id,a.ts,a.uid,a.nickname,a.action,a.detail,a.ip"
+                        " FROM audit_log a WHERE a.event_id=? ORDER BY a.id DESC LIMIT 100",
+                        (eid2,))]
+                    conn.close()
+                    return self._json(200, {"event": dict(ev), "members": members,
+                                            "dishes": dishes, "recipes": recipes,
+                                            "audit": acts})
+
+                if method == "GET" and path == "/api/admin/recipes":
+                    limit = min(_int((qs.get("limit") or [200])[0]) or 200, 500)
+                    rows = conn.execute(
+                        "SELECT r.id, r.name, r.author, r.description, r.created_at, r.owner_uid,"
+                        " r.owner_event_id, r.adapted_from, r.ingredients, r.steps,"
+                        " e.name AS event_name,"
+                        " (SELECT nickname FROM event_members m WHERE m.event_id=r.owner_event_id"
+                        "   AND m.uid=r.owner_uid) AS owner_nickname"
+                        " FROM recipes r LEFT JOIN events e ON e.id=r.owner_event_id"
+                        " WHERE r.source='local' ORDER BY r.id DESC LIMIT ?", (limit,)).fetchall()
+                    items = []
+                    for r in rows:
+                        d2 = dict(r)
+                        try:
+                            d2["ingredients"] = json.loads(d2["ingredients"])
+                        except Exception:
+                            d2["ingredients"] = []
+                        try:
+                            d2["steps_count"] = len(json.loads(d2["steps"] or "[]"))
+                        except Exception:
+                            d2["steps_count"] = 0
+                        d2.pop("steps", None)
+                        items.append(d2)
+                    conn.close()
+                    return self._json(200, {"count": len(items), "items": items})
+
+                if method == "GET" and path == "/api/admin/audit":
+                    limit = min(_int((qs.get("limit") or [200])[0]) or 200, 500)
+                    uid_f = (qs.get("uid") or [""])[0].strip()
+                    eid_f = _int((qs.get("event_id") or [None])[0])
+                    act_f = (qs.get("action") or [""])[0].strip()
+                    before = _int((qs.get("before_id") or [None])[0])
+                    where, params = [], []
+                    if uid_f:
+                        where.append("a.uid=?"); params.append(uid_f)
+                    if eid_f is not None:
+                        where.append("a.event_id=?"); params.append(eid_f)
+                    if act_f:
+                        where.append("a.action=?"); params.append(act_f)
+                    if before:
+                        where.append("a.id<?"); params.append(before)
+                    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+                    rows = conn.execute(
+                        "SELECT a.id,a.ts,a.uid,a.nickname,a.action,a.event_id,a.detail,a.ip,"
+                        " e.name AS event_name FROM audit_log a"
+                        " LEFT JOIN events e ON e.id=a.event_id" + wsql +
+                        " ORDER BY a.id DESC LIMIT ?", params + [limit]).fetchall()
+                    conn.close()
+                    return self._json(200, {"count": len(rows), "items": [dict(r) for r in rows]})
+
+                conn.close()
+                return self._err(404, "管理接口不存在")
 
             return self._err(404, "接口不存在")
         except ValueError as e:

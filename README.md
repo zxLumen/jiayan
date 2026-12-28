@@ -79,6 +79,13 @@ python3 tests/smoke_real.py   # 真语料冒烟：搜索/加菜/提交/汇总/�
 - **采购只到清单**：不接生鲜电商下单（无 API/账号），产出是微信群可粘贴的纯文本清单。
 - **服务端校验所有写接口**：长度/范围/存在性检查，请求体上限 64KB，错误统一 JSON。
 
+## 管理后台
+
+- 地址：**https://jiayan.zxlumen.cn/admin**；默认账号 `admin` / 密码 `demo123`（可用环境变量 `JIAYAN_ADMIN_USER` / `JIAYAN_ADMIN_PASS` 覆盖）；登录后发 7 天 HttpOnly cookie `jy_admin`，会话存 `admin_sessions` 表；登录失败/成功都记审计。未登录访问 `/api/admin/*` 一律 401。
+- 能看什么：① 概览：访客数/家宴数/成员关系/家人投稿/操作记录/今日操作/下厨房菜谱 + 最近 20 条操作；② **访客**：昵称、UID、首次/最近来访、IP、UA、创建家宴数、参与家宴数、投稿数、操作数，点开看其参与/创建的家宴、投稿菜谱、最近 100 条操作；③ **家宴**：ID/名称/日期/创建人/成员数/菜数/投稿数/邀请链接，点开看成员（角色/UID/加入时间）、菜单（份数/添加人/来源）、本家宴投稿、操作记录；④ **投稿菜谱**：所有 `source=local` 的家人投稿/改编菜谱（作者/所属家宴/投稿人/食材/步骤数/时间）；⑤ **操作记录**：可按访客 UID、家宴 ID、动作类型筛选，最新 300 条（时间/访客/动作/家宴/详情/IP）。
+- 记录的动作：`event_create` 创建家宴、`event_join` 加入家宴、`invite_rotate` 重置邀请链接、`dish_add` 加菜、`dish_remove` 移出菜、`dish_servings` 改份数、`recipe_submit` 投稿/改编食谱、`shopping_toggle` 采购勾选、`shopping_reset` 清空勾选、`admin_login_ok/fail` 管理员登录。访客表 `visitors` 记录首次/最近来访、IP、UA、昵称（`/api/state` 自动 touch）。
+- 历史回填：上线管理后台前的成员/加菜记录已按原时间补为「历史回填」审计条目（18 条）；之前访客没有操作明细的部分无法追溯。
+
 ## 目录
 
 ```

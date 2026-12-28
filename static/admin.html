@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>家宴 · 管理后台</title>
+<style>
+:root{--bg:#f6f3ee;--card:#fff;--ink:#26211d;--muted:#877c72;--line:#e6ded3;--accent:#b23a2b;--accent2:#f7ebe6;--ok:#2e7d4f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5}
+.wrap{max-width:1100px;margin:0 auto;padding:14px}
+h1{font-size:20px;margin:0;color:var(--accent)}
+h2{font-size:15px;margin:16px 0 8px}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 12px}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button:hover{filter:brightness(.98)}
+input,select{font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 9px;background:#fff}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:10px 0}
+.login{max-width:340px;margin:12vh auto;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:22px}
+.login h1{margin-bottom:12px}
+.login input{width:100%;margin:6px 0}
+.login button{width:100%;margin-top:12px;padding:9px}
+.err{color:var(--accent);font-size:13px;min-height:18px;margin-top:6px}
+.topbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 0}
+.topbar .sp{flex:1}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin:8px 0}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.stat b{font-size:20px;display:block;color:var(--accent)}
+.stat span{color:var(--muted);font-size:12px}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th,td{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;font-size:13px}
+th{background:#faf7f2;color:var(--muted);font-weight:600;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+tr.click{cursor:pointer}
+tr.click:hover td{background:#fdf9f5}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
+.muted{color:var(--muted)}
+.tag{display:inline-block;font-size:11px;border-radius:5px;padding:1px 6px;background:var(--accent2);color:var(--accent)}
+.tag.owner{background:#e8f1fb;color:#245c9c}
+.tag.member{background:#eef6ee;color:var(--ok)}
+.small{font-size:12px}
+.scroll{overflow-x:auto}
+.panel{margin-top:10px}
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px 14px}
+.kv div{font-size:13px}
+.kv b{color:var(--muted);font-weight:500;margin-right:4px}
+.filters{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.detail-box{background:#fbf8f4;border:1px dashed var(--line);border-radius:10px;padding:10px;margin-top:8px}
+</style>
+</head>
+<body>
+<div id="loginView" class="login">
+  <h1>家宴 · 管理后台</h1>
+  <input id="lgUser" placeholder="账号" autocomplete="username">
+  <input id="lgPass" type="password" placeholder="密码" autocomplete="current-password">
+  <div class="err" id="lgErr"></div>
+  <button class="primary" id="lgBtn">登录</button>
+</div>
+
+<div id="appView" class="wrap" style="display:none">
+  <div class="topbar">
+    <h1>家宴 · 管理后台</h1>
+    <span class="muted small">只读查看：访客 / 家宴 / 投稿 / 操作记录</span>
+    <span class="sp"></span>
+    <button id="refreshBtn">刷新</button>
+    <button id="logoutBtn">退出</button>
+  </div>
+  <div class="stats" id="stats"></div>
+  <div class="tabs" id="tabs">
+    <button data-tab="home" class="active">概览</button>
+    <button data-tab="visitors">访客</button>
+    <button data-tab="events">家宴</button>
+    <button data-tab="recipes">投稿菜谱</button>
+    <button data-tab="audit">操作记录</button>
+  </div>
+  <div id="view"></div>
+</div>
+
+<script>
+(function(){
+'use strict';
+const $ = s => document.querySelector(s);
+const esc = s => String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = s => (s||'').replace(/^\d{4}-/,'');
+const uidShort = u => u ? String(u).slice(0,8)+'…' : '';
+const ACTION_NAMES = {
+  event_create:'创建家宴', event_join:'加入家宴', invite_rotate:'重置邀请',
+  dish_add:'加菜', dish_remove:'移出菜', dish_servings:'改份数',
+  recipe_submit:'提交/改编食谱', shopping_toggle:'采购勾选', shopping_reset:'清空勾选',
+  admin_login_ok:'管理员登录', admin_login_fail:'管理员登录失败'
+};
+let curTab = 'home';
+
+async function api(path, opts){
+  const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{}));
+  const d = await r.json().catch(()=>({}));
+  if (!r.ok) { const e = new Error(d.error || ('请求失败 '+r.status)); e.status = r.status; throw e; }
+  return d;
+}
+
+async function boot(){
+  try{
+    await api('/api/admin/overview');
+    showApp();
+  }catch(e){
+    if (e.status === 401) { $('#loginView').style.display='block'; $('#appView').style.display='none'; }
+  }
+}
+$('#lgBtn').addEventListener('click', doLogin);
+$('#lgPass').addEventListener('keydown', e=>{ if(e.key==='Enter') doLogin(); });
+$('#lgUser').addEventListener('keydown', e=>{ if(e.key==='Enter') $('#lgPass').focus(); });
+async function doLogin(){
+  $('#lgErr').textContent='';
+  const username = $('#lgUser').value.trim();
+  const password = $('#lgPass').value;
+  if(!username || !password){ $('#lgErr').textContent='请输入账号和密码'; return; }
+  try{
+    await api('/api/admin/login', {method:'POST', body: JSON.stringify({username, password})});
+    $('#lgPass').value='';
+    showApp();
+  }catch(e){ $('#lgErr').textContent = e.message; }
+}
+$('#logoutBtn').addEventListener('click', async ()=>{
+  try{ await api('/api/admin/logout', {method:'POST', body:'{}'}); }catch(e){}
+  location.reload();
+});
+$('#refreshBtn').addEventListener('click', ()=>loadTab(curTab));
+document.querySelectorAll('#tabs button').forEach(b=>b.addEventListener('click', ()=>{
+  document.querySelectorAll('#tabs button').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active'); curTab = b.dataset.tab; loadTab(curTab);
+}));
+
+async function showApp(){
+  $('#loginView').style.display='none'; $('#appView').style.display='block';
+  await loadStats(); loadTab('home');
+}
+async function loadStats(){
+  const d = await api('/api/admin/overview');
+  const items = [['访客', d.visitors], ['家宴', d.events], ['成员关系', d.members], ['家人投稿', d.local_recipes],
+                 ['操作记录', d.audit], ['今日操作', d.today_actions], ['下厨房菜谱', d.xcf_recipes]];
+  $('#stats').innerHTML = items.map(([k,v])=>`<div class="stat"><b>${esc(v)}</b><span>${esc(k)}</span></div>`).join('');
+  window._recent = d.recent || [];
+}
+function loadTab(tab){
+  if (tab==='home') return renderHome();
+  if (tab==='visitors') return loadVisitors();
+  if (tab==='events') return loadEvents();
+  if (tab==='recipes') return loadRecipes();
+  if (tab==='audit') return loadAudit();
+}
+function renderHome(){
+  $('#view').innerHTML = `<div class="card"><h2 style="margin-top:0">最近操作</h2>${auditTable(window._recent||[])}</div>`;
+}
+function auditTable(items){
+  if(!items.length) return '<div class="muted">暂无记录</div>';
+  return `<div class="scroll"><table><thead><tr><th>时间</th><th>访客</th><th>动作</th><th>家宴</th><th>详情</th><th>IP</th></tr></thead><tbody>` +
+    items.map(a=>`<tr><td class="mono">${esc(fmt(a.ts))}</td><td>${a.uid==='admin'?'<span class="tag">管理员</span>':esc(a.nickname||'—')+'<div class="muted mono small">'+esc(uidShort(a.uid))+'</div>'}</td><td>${esc(ACTION_NAMES[a.action]||a.action)}</td><td>${a.event_id?esc(a.event_name||('#'+a.event_id)):'—'}</td><td>${esc(a.detail)}</td><td class="mono small">${esc(a.ip||'')}</td></tr>`).join('') + `</tbody></table></div>`;
+}
+async function loadVisitors(){
+  $('#view').innerHTML = '<div class="muted">加载访客…</div>';
+  const d = await api('/api/admin/visitors?limit=300');
+  if(!d.items.length){ $('#view').innerHTML = '<div class="card muted">暂无访客</div>'; return; }
+  $('#view').innerHTML = `<div class="scroll"><table><thead><tr><th>昵称</th><th>访客 UID</th><th>首次来访</th><th>最近来访</th><th>IP</th><th>创建家宴</th><th>参与家宴</th><th>投稿</th><th>操作</th></tr></thead><tbody>` +
+    d.items.map(v=>{
+      const nic = v.member_nicks || v.nickname || '—';
+      return `<tr class="click" data-uid="${esc(v.uid)}"><td>${esc(nic)}</td><td class="mono">${esc(v.uid)}</td><td class="mono">${esc(fmt(v.first_seen))}</td><td class="mono">${esc(fmt(v.last_seen))}</td><td class="mono small">${esc(v.last_ip||'')}</td><td>${v.owned}</td><td>${v.joined}</td><td>${v.recipes_cnt}</td><td>${v.actions_cnt}</td></tr>`;
+    }).join('') + `</tbody></table></div><div id="vDetail"></div>`;
+  document.querySelectorAll('#view tr.click').forEach(tr=>tr.addEventListener('click', ()=>loadVisitor(tr.dataset.uid)));
+}
+async function loadVisitor(uid){
+  const box = $('#vDetail'); box.innerHTML = '<div class="card muted">加载…</div>';
+  try{
+    const d = await api('/api/admin/visitors/'+uid);
+    const v = d.visitor;
+    box.innerHTML = `<div class="card">
+      <h2 style="margin-top:0">访客 ${esc(v.nickname||'—')} <span class="mono muted small">${esc(v.uid)}</span></h2>
+      <div class="kv">
+        <div><b>首次来访</b>${esc(v.first_seen)}</div>
+        <div><b>最近来访</b>${esc(v.last_seen)}</div>
+        <div><b>最近 IP</b>${esc(v.last_ip||'')}</div>
+        <div><b>UA</b><span class="small muted">${esc(v.last_ua||'')}</span></div>
+      </div>
+      <h2>参与 / 创建的家宴（${d.memberships.length}）</h2>
+      ${d.memberships.length ? `<table><thead><tr><th>家宴 ID</th><th>名称</th><th>日期</th><th>角色</th><th>昵称</th><th>加入时间</th></tr></thead><tbody>`+
+        d.memberships.map(m=>`<tr><td>${m.id}</td><td>${esc(m.name)}</td><td>${esc(m.date||'')}</td><td><span class="tag ${m.role}">${m.role==='owner'?'创建人':'成员'}</span></td><td>${esc(m.nickname)}</td><td class="mono">${esc(fmt(m.joined_at))}</td></tr>`).join('')+`</tbody></table>` : '<div class="muted">无</div>'}
+      <h2>投稿 / 改编的菜谱（${d.recipes.length}）</h2>
+      ${d.recipes.length ? d.recipes.map(r=>`<div class="detail-box"><b>${esc(r.name)}</b> <span class="muted small">#${r.id} · ${esc(fmt(r.created_at))} · 家宴 #${r.owner_event_id} · ${esc(r.author||'')}</span><div class="small muted">${esc((r.ingredients||[]).join('、').slice(0,200))}</div></div>`).join('') : '<div class="muted">无</div>'}
+      <h2>最近操作（${d.audit.length}）</h2>
+      ${auditTable(d.audit.map(a=>Object.assign({uid:uid, nickname:v.nickname},a)))}
+    </div>`;
+  }catch(e){ box.innerHTML = `<div class="card muted">${esc(e.message)}</div>`; }
+}
+async function loadEvents(){
+  $('#view').innerHTML = '<div class="muted">加载家宴…</div>';
+  const d = await api('/api/admin/events');
+  if(!d.items.length){ $('#view').innerHTML = '<div class="card muted">暂无家宴</div>'; return; }
+  $('#view').innerHTML = `<div class="scroll"><table><thead><tr><th>ID</th><th>家宴</th><th>日期</th><th>创建人</th><th>成员</th><th>菜数</th><th>投稿</th><th>创建时间</th><th>邀请链接</th></tr></thead><tbody>` +
+    d.items.map(e=>`<tr class="click" data-eid="${e.id}"><td>${e.id}</td><td><b>${esc(e.name)}</b></td><td>${esc(e.date||'')}</td><td>${esc(e.owner_nickname||'—')}<div class="mono muted small">${esc(uidShort(e.owner_uid))}</div></td><td>${e.members}</td><td>${e.dishes}</td><td>${e.local_recipes}</td><td class="mono">${esc(fmt(e.created_at))}</td><td class="small"><span class="mono">${esc((location.origin+'/?invite='+(e.invite_token||'')).slice(0,58))}</span></td></tr>`).join('') + `</tbody></table></div><div id="eDetail"></div>`;
+  document.querySelectorAll('#view tr.click').forEach(tr=>tr.addEventListener('click', ()=>loadEvent(tr.dataset.eid)));
+}
+async function loadEvent(eid){
+  const box = $('#eDetail'); box.innerHTML = '<div class="card muted">加载…</div>';
+  try{
+    const d = await api('/api/admin/events/'+eid);
+    const ev = d.event;
+    box.innerHTML = `<div class="card">
+      <h2 style="margin-top:0">#${ev.id} ${esc(ev.name)} <span class="muted small">${esc(ev.date||'')} · ${esc(fmt(ev.created_at))}</span></h2>
+      <div class="kv"><div><b>邀请链接</b><span class="mono small">${esc(location.origin)}/?invite=${esc(ev.invite_token||'')}</span></div>
+        <div><b>创建人 UID</b><span class="mono small">${esc(ev.owner_uid||'（未认领）')}</span></div></div>
+      <h2>成员（${d.members.length}）</h2>
+      ${d.members.length ? `<table><thead><tr><th>昵称</th><th>角色</th><th>UID</th><th>加入时间</th></tr></thead><tbody>`+
+        d.members.map(m=>`<tr><td>${esc(m.nickname)}</td><td><span class="tag ${m.role}">${m.role==='owner'?'创建人':'成员'}</span></td><td class="mono small">${esc(m.uid)}</td><td class="mono">${esc(fmt(m.joined_at))}</td></tr>`).join('')+`</tbody></table>` : '<div class="muted">暂无成员</div>'}
+      <h2>家宴菜单（${d.dishes.length}）</h2>
+      ${d.dishes.length ? `<table><thead><tr><th>菜名</th><th>份数</th><th>添加人</th><th>来源</th><th>添加时间</th></tr></thead><tbody>`+
+        d.dishes.map(x=>`<tr><td>${esc(x.name)}</td><td>${(+x.servings).toFixed(1).replace(/\\.0$/,'')}</td><td>${esc(x.added_by||'')}</td><td>${x.source==='local'?'家人投稿':('下厨房 '+esc(x.xcf_id||''))}</td><td class="mono">${esc(fmt(x.created_at))}</td></tr>`).join('')+`</tbody></table>` : '<div class="muted">无菜品</div>'}
+      <h2>本家宴投稿菜谱（${d.recipes.length}）</h2>
+      ${d.recipes.length ? d.recipes.map(r=>`<div class="detail-box"><b>${esc(r.name)}</b> <span class="muted small">#${r.id} · ${esc(fmt(r.created_at))} · ${esc(r.author||'')}</span><div class="small muted">${esc((r.ingredients||[]).join('、').slice(0,200))}</div></div>`).join('') : '<div class="muted">无</div>'}
+      <h2>操作记录（${d.audit.length}）</h2>
+      ${auditTable(d.audit.map(a=>Object.assign({event_id:eid, event_name:ev.name},a)))}
+    </div>`;
+  }catch(e){ box.innerHTML = `<div class="card muted">${esc(e.message)}</div>`; }
+}
+async function loadRecipes(){
+  $('#view').innerHTML = '<div class="muted">加载投稿菜谱…</div>';
+  const d = await api('/api/admin/recipes?limit=300');
+  if(!d.items.length){ $('#view').innerHTML = '<div class="card muted">暂无家人投稿/改编菜谱</div>'; return; }
+  $('#view').innerHTML = `<div class="scroll"><table><thead><tr><th>ID</th><th>菜名</th><th>作者</th><th>所属家宴</th><th>投稿人</th><th>食材</th><th>步骤</th><th>时间</th></tr></thead><tbody>` +
+    d.items.map(r=>`<tr><td>${r.id}</td><td><b>${esc(r.name)}</b>${r.adapted_from?` <span class="tag">改编 #${r.adapted_from}</span>`:''}</td><td>${esc(r.author||'')}</td><td>${esc(r.event_name||('#'+(r.owner_event_id||'')))}</td><td>${esc(r.owner_nickname||'')}<div class="mono muted small">${esc(uidShort(r.owner_uid))}</div></td><td class="small">${esc((r.ingredients||[]).slice(0,6).join('、'))}</td><td>${r.steps_count}</td><td class="mono">${esc(fmt(r.created_at))}</td></tr>`).join('') + `</tbody></table></div>`;
+}
+async function loadAudit(){
+  const p = new URLSearchParams();
+  const uid = ($('#fUid') && $('#fUid').value || '').trim();
+  const eid = ($('#fEid') && $('#fEid').value || '').trim();
+  const act = ($('#fAct') && $('#fAct').value || '').trim();
+  if(uid) p.set('uid', uid);
+  if(eid) p.set('event_id', eid);
+  if(act) p.set('action', act);
+  p.set('limit','300');
+  const d = await api('/api/admin/audit?'+p.toString());
+  $('#view').innerHTML = `<div class="filters">
+      <input id="fUid" placeholder="访客 UID" value="${esc(uid)}" style="width:200px">
+      <input id="fEid" placeholder="家宴 ID" value="${esc(eid)}" style="width:80px">
+      <select id="fAct"><option value="">全部动作</option>${Object.keys(ACTION_NAMES).map(k=>`<option value="${k}" ${k===act?'selected':''}>${ACTION_NAMES[k]}</option>`).join('')}</select>
+      <button id="fGo" class="primary">筛选</button>
+      <button id="fClr">清空</button>
+      <span class="muted small">共 ${d.count} 条（最多 300）</span>
+    </div>${auditTable(d.items)}`;
+  $('#fGo').onclick = loadAudit;
+  $('#fClr').onclick = ()=>{ $('#fUid').value=''; $('#fEid').value=''; $('#fAct').value=''; loadAudit(); };
+}
+
+boot();
+})();
+</script>
+</body>
+</html>

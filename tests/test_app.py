@@ -628,6 +628,94 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(d3["event"]["role"], "member")
 
 
+    def test_8_admin_backend_visitors_events_recipes_audit(self):
+        def admin_call(method, path, body=None, cookie=None):
+            url = f"http://127.0.0.1:{self.port}{path}"
+            data = json.dumps(body).encode() if body is not None else None
+            headers = {"Content-Type": "application/json"}
+            if cookie:
+                headers["Cookie"] = "jy_admin=" + cookie
+            req = urllib.request.Request(url, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req) as r:
+                    sc = r.headers.get_all("Set-Cookie") or []
+                    tok = None
+                    for c in sc:
+                        m = re.search(r"jy_admin=([A-Za-z0-9_-]{16,64})", c)
+                        if m:
+                            tok = m.group(1)
+                    return r.status, json.loads(r.read()), tok
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read()), None
+
+        # 未登录访问管理接口 → 401
+        st, _, _ = admin_call("GET", "/api/admin/overview")
+        self.assertEqual(st, 401)
+        # 密码错 → 401；正确 → 200 + cookie
+        st, _, tok = admin_call("POST", "/api/admin/login",
+                                {"username": "admin", "password": "wrong"})
+        self.assertEqual(st, 401)
+        st, d, tok = admin_call("POST", "/api/admin/login",
+                                {"username": "admin", "password": "demo123"})
+        self.assertEqual(st, 200)
+        self.assertTrue(tok)
+        # 概览
+        st, ov, _ = admin_call("GET", "/api/admin/overview", cookie=tok)
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(ov["visitors"], 1)
+        self.assertGreaterEqual(ov["events"], 2)
+        self.assertGreaterEqual(ov["local_recipes"], 2)
+        self.assertGreaterEqual(ov["audit"], 5)
+        # 访客列表 + 单个访客详情（A 的 uid）
+        st, vs, _ = admin_call("GET", "/api/admin/visitors", cookie=tok)
+        self.assertEqual(st, 200)
+        item = next(x for x in vs["items"] if x["uid"] == self.uid)
+        self.assertGreaterEqual(item["owned"], 2)
+        self.assertGreaterEqual(item["recipes_cnt"], 2)
+        st, vd, _ = admin_call("GET", f"/api/admin/visitors/{self.uid}", cookie=tok)
+        self.assertEqual(st, 200)
+        names = [m["name"] for m in vd["memberships"]]
+        self.assertIn("私密家宴", names)
+        self.assertTrue(any(r["name"] == "我家少油红烧肉" for r in vd["recipes"]))
+        acts = [a["action"] for a in vd["audit"]]
+        self.assertIn("event_create", acts)
+        self.assertIn("dish_add", acts)
+        # 家宴列表 + 家宴详情（成员/菜单/投稿/审计）
+        st, evs, _ = admin_call("GET", "/api/admin/events", cookie=tok)
+        self.assertEqual(st, 200)
+        ev = next(x for x in evs["items"] if x["name"] == "私密家宴")
+        self.assertGreaterEqual(ev["members"], 3)  # A主人 + B家人 + 丙
+        st, ed, _ = admin_call("GET", f"/api/admin/events/{ev['id']}", cookie=tok)
+        self.assertEqual(st, 200)
+        roles = {m["nickname"]: m["role"] for m in ed["members"]}
+        self.assertEqual(roles.get("A主人"), "owner")
+        self.assertEqual(roles.get("B家人"), "member")
+        self.assertTrue(any(x["added_by"] == "B家人" for x in ed["dishes"]))
+        self.assertTrue(any(a["action"] == "dish_add" for a in ed["audit"]))
+        # 投稿菜谱列表
+        st, rc, _ = admin_call("GET", "/api/admin/recipes", cookie=tok)
+        self.assertEqual(st, 200)
+        r = next(x for x in rc["items"] if x["name"] == "我家少油红烧肉")
+        self.assertTrue(r["event_name"])
+        self.assertIn("300克五花肉", r["ingredients"])
+        # 操作记录筛选
+        st, au, _ = admin_call("GET", "/api/admin/audit?action=event_join", cookie=tok)
+        self.assertEqual(st, 200)
+        self.assertGreaterEqual(au["count"], 2)
+        self.assertTrue(all(x["action"] == "event_join" for x in au["items"]))
+        st, au2, _ = admin_call("GET", "/api/admin/audit?uid=" + self.uid, cookie=tok)
+        self.assertTrue(any(x["action"] == "event_create" for x in au2["items"]))
+        # 页面本身可访问
+        st, html = self.call("GET", "/admin", raw=True)
+        self.assertEqual(st, 200)
+        self.assertIn("管理后台", html)
+        # 退出 → 会话失效
+        st, _, _ = admin_call("POST", "/api/admin/logout", {}, cookie=tok)
+        self.assertEqual(st, 200)
+        st, _, _ = admin_call("GET", "/api/admin/overview", cookie=tok)
+        self.assertEqual(st, 401)
+
+
 import urllib.parse  # noqa: E402
 
 if __name__ == "__main__":
