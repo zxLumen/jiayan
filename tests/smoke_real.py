@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -92,12 +93,15 @@ def main():
         st, d = call("POST", f"/api/events/{eid}/dishes",
                      {"recipe_id": xhs["id"], "servings": 2, "added_by": "妈妈"})
         assert st == 200
-        # 3) 家庭成员提交一道自家菜
-        st, d = call("POST", "/api/recipes", {
-            "event_id": eid, "name": "外婆的糖拌西红柿", "author": "外婆", "servings": 1,
-            "ingredients": ["2个西红柿", "2勺白糖", "适量盐"],
-            "steps": ["西红柿切块", "撒糖拌匀冷藏 10 分钟"]})
-        assert st == 200 and len(d["dishes"]) == 3
+        # 3) 已关闭自行新增食谱：只能从菜谱库选菜编辑后加入家宴
+        try:
+            call("POST", "/api/recipes", {
+                "event_id": eid, "name": "外婆的糖拌西红柿", "author": "外婆", "servings": 1,
+                "ingredients": ["2个西红柿", "2勺白糖", "适量盐"],
+                "steps": ["西红柿切块", "撒糖拌匀冷藏 10 分钟"]})
+            raise AssertionError("自行新增食谱应已被关闭（403）")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, e.code
 
         # 3b) 图文详情 + 编辑后加入
         st, res3 = call("GET", "/api/recipes/search?q=" + urllib.parse.quote("红烧肉") + "&limit=10")
@@ -121,6 +125,9 @@ def main():
         assert st == 200, d
         edited = next(x for x in d["dishes"] if x["name"] == "我家改良版红烧肉")
         assert edited["ingredients"][0] == "300克五花肉"
+        # 编辑后的家宴版本不进全局食谱库
+        st, lib = call("GET", "/api/recipes/search?q=" + urllib.parse.quote("我家改良版红烧肉"))
+        assert st == 200 and lib["results"] == [], lib
 
         # 4) 汇总全员食材
         st, agg = call("GET", f"/api/events/{eid}/ingredients")
@@ -128,7 +135,7 @@ def main():
         for it in agg["items"][:14]:
             print(f"  [{it['category']}] {it['name']} {it['qty_text']} <- "
                   + " + ".join(f"{b['dish']} {b['contribution']}" for b in it["breakdown"]))
-        assert agg["stats"]["dishes"] == 4 and agg["stats"]["items"] > 5
+        assert agg["stats"]["dishes"] == 3 and agg["stats"]["items"] > 5
 
         # 5) 采购清单：勾选、导出
         first_key = agg["items"][0]["key"]
@@ -139,7 +146,7 @@ def main():
         print("\n".join(text.splitlines()[:8]))
         st, shop2 = call("GET", f"/api/events/{eid}/shopping")
         assert sum(1 for x in shop2["items"] if x["checked"]) == 1
-        print("SMOKE OK: 4 dishes,", agg["stats"]["items"], "merged items, export", len(text), "chars")
+        print("SMOKE OK: 3 dishes,", agg["stats"]["items"], "merged items, export", len(text), "chars")
     finally:
         p.terminate()
         try:

@@ -283,6 +283,26 @@ class ApiTest(unittest.TestCase):
             type(self).uid = uid
         return st, data
 
+    def _insert_recipe(self, name, ingredients, steps, source="xcf", owner_uid=None,
+                       owner_event_id=None, detail=None, author="测试作者", desc="",
+                       image="", heat=0):
+        """测试夹具：直接入库一条菜谱（跳过已关闭的自行新增接口）。"""
+        conn = J.connect()
+        ings_j = json.dumps(ingredients, ensure_ascii=False)
+        steps_j = json.dumps(steps, ensure_ascii=False)
+        detail_json = json.dumps(detail, ensure_ascii=False) if detail is not None else None
+        blob = " ".join([name, desc, author, " ".join(ingredients), " ".join(steps)]).lower()[:4000]
+        cur = conn.execute(
+            "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+            "search_blob,created_at,image,detail_json,owner_uid,owner_event_id,heat)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (source, name, "", desc, author, ings_j, steps_j, blob,
+             "2026-12-30 00:00:00", image, detail_json, owner_uid, owner_event_id, heat))
+        rid = cur.lastrowid
+        J._upsert_search_doc(conn, rid)
+        conn.close()
+        return rid
+
     def test_1_health_and_state(self):
         st, d = self.call("GET", "/healthz")
         self.assertEqual(st, 200)
@@ -299,7 +319,7 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("家宴", html)
 
-    def test_2_submit_recipe_and_menu(self):
+    def test_2_add_dish_and_no_custom_recipe(self):
         st, d = self.call("POST", "/api/events",
                           {"name": "测试宴", "date": "2026-12-30", "nickname": "小王"})
         self.assertEqual(st, 200)
@@ -307,13 +327,20 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(d["event"]["role"], "owner")
         self.assertEqual(d["event"]["nickname"], "小王")
         self.assertTrue(d["event"]["invite_token"])
-        st, d = self.call("POST", "/api/recipes", {
+        # 已关闭自行新增食谱：只能从菜谱库选菜，编辑后加入家宴
+        st, err = self.call("POST", "/api/recipes", {
             "event_id": eid, "name": "外婆红烧肉", "author": "小王", "servings": 2,
             "ingredients": ["500克五花肉", "适量盐"], "steps": ["焯水", "炖 1 小时"]})
+        self.assertEqual(st, 403)
+        self.assertIn("关闭", err["error"])
+        rid = self._insert_recipe("外婆红烧肉", ["500克五花肉", "适量盐"],
+                                  ["焯水", "炖 1 小时"], source="xcf")
+        st, d = self.call("POST", f"/api/events/{eid}/dishes",
+                          {"recipe_id": rid, "servings": 2, "added_by": "小王"})
         self.assertEqual(st, 200)
         self.assertEqual(len(d["dishes"]), 1)
-        rid = d["recipe_id"]
         self.assertEqual(d["dishes"][0]["added_by"], "小王")
+        self.assertEqual(d["dishes"][0]["edit_mode"], "adapt")
         # 重复加同一道菜 → 覆盖份数不重复
         st, d = self.call("POST", f"/api/events/{eid}/dishes",
                           {"recipe_id": rid, "servings": 1, "added_by": "小李"})
@@ -321,10 +348,10 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(len(d["dishes"]), 1)
         self.assertEqual(d["dishes"][0]["servings"], 1)
         self.assertEqual(d["dishes"][0]["added_by"], "小王")  # 服务端用成员昵称
-        # 本地投稿可被检索到
+        # 菜谱库可检索到下厨房原谱
         st, r = self.call("GET", "/api/recipes/search?q=" + urllib.parse.quote("外婆红烧肉"))
         self.assertEqual(st, 200)
-        self.assertTrue(any(x["name"] == "外婆红烧肉" and x["source"] == "local"
+        self.assertTrue(any(x["name"] == "外婆红烧肉" and x["source"] == "xcf"
                             for x in r["results"]))
         # 调份数 & 删除
         did = d["dishes"][0]["dish_id"]
@@ -337,12 +364,15 @@ class ApiTest(unittest.TestCase):
         st, d = self.call("POST", "/api/events",
                           {"name": "年夜饭", "date": "2026-12-31", "nickname": "小李"})
         eid = d["event"]["id"]
-        st, d = self.call("POST", "/api/recipes", {
-            "event_id": eid, "name": "红烧肉", "author": "妈", "servings": 1,
-            "ingredients": ["500克五花肉", "2勺生抽", "适量盐"], "steps": ["炖"]})
-        st, d = self.call("POST", "/api/recipes", {
-            "event_id": eid, "name": "回锅肉", "author": "爸", "servings": 1,
-            "ingredients": ["1斤五花肉", "3个青椒", "适量盐"], "steps": ["炒"]})
+        uid = self.uid
+        r1 = self._insert_recipe("红烧肉", ["500克五花肉", "2勺生抽", "适量盐"], ["炖"],
+                                 source="local", owner_uid=uid, owner_event_id=eid)
+        r2 = self._insert_recipe("回锅肉", ["1斤五花肉", "3个青椒", "适量盐"], ["炒"],
+                                 source="local", owner_uid=uid, owner_event_id=eid)
+        st, d = self.call("POST", f"/api/events/{eid}/dishes", {"recipe_id": r1, "servings": 1})
+        self.assertEqual(st, 200)
+        st, d = self.call("POST", f"/api/events/{eid}/dishes", {"recipe_id": r2, "servings": 1})
+        self.assertEqual(st, 200)
         st, agg = self.call("GET", f"/api/events/{eid}/ingredients")
         self.assertEqual(st, 200)
         items = {it["key"]: it for it in agg["items"]}
@@ -376,6 +406,8 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(st, 400)
         st, d = self.call("POST", "/api/recipes", {"name": "空食材", "ingredients": []})
         self.assertEqual(st, 400)
+        st, d = self.call("POST", "/api/recipes", {"name": "新菜", "ingredients": ["1个鸡蛋"]})
+        self.assertEqual(st, 403)
         st, d = self.call("POST", "/api/events/99999/shopping/toggle", {"key": "x", "checked": True})
         self.assertEqual(st, 403)
         st, d = self.call("GET", "/api/recipes/999999")
@@ -619,13 +651,19 @@ class ApiTest(unittest.TestCase):
         st, st_b, _ = self.raw_call("GET", "/api/state", uid=uid_b)
         self.assertIsNone(st_b["event"])
         self.assertEqual(st_b["events"], [])
-        # B 的搜索看不到 A 的家人投稿（我家少油红烧肉，属于 A 的图文宴）
+        # 家宴里改编的食谱只在当前家宴菜单，不进全局食谱库（提交者自己也搜不到）
         st, sr_b, _ = self.raw_call(
             "GET", "/api/recipes/search?q=" + urllib.parse.quote("我家少油红烧肉"), uid=uid_b)
         self.assertNotIn("我家少油红烧肉", [x["name"] for x in sr_b["results"]])
         st, sr_a = self.call(
             "GET", "/api/recipes/search?q=" + urllib.parse.quote("我家少油红烧肉"))
-        self.assertIn("我家少油红烧肉", [x["name"] for x in sr_a["results"]])
+        self.assertNotIn("我家少油红烧肉", [x["name"] for x in sr_a["results"]])
+        # 但家宴成员仍可点开详情；其他家宴以外的人访问 404
+        loc = next(x for x in st_a["dishes"] if x["source"] == "local")
+        st, _, _ = self.raw_call("GET", f"/api/recipes/{loc['recipe_id']}", uid=uid_b)
+        self.assertEqual(st, 404)
+        st, _, _ = self.raw_call("GET", f"/api/recipes/{loc['recipe_id']}", uid=self.uid)
+        self.assertEqual(st, 200)
         # A 创建私密家宴 → 得到邀请 token；B 通过链接加入（要昵称）
         st, created = self.call("POST", "/api/events",
                                 {"name": "私密家宴", "date": "2027-01-01", "nickname": "A主人"})
@@ -771,6 +809,8 @@ class ApiTest(unittest.TestCase):
 
 
     def test_9_search_pagination_ranked_full(self):
+        # 补一条下厨房原谱，保证「红烧肉」有 App 结果 + 本地目录兜底两条
+        self._insert_recipe("家常红烧肉", ["500克五花肉"], ["炖"], source="xcf", heat=10)
         # 没搜索词：直接分页浏览全量目录
         st, b1 = self.call("GET", "/api/recipes/search?q=&page=1&page_size=1")
         self.assertEqual(st, 200)
@@ -997,13 +1037,20 @@ class ApiTest(unittest.TestCase):
             st, d, _ = self.raw_call("POST", "/api/join", {
                 "token": token, "nickname": "乙"}, uid=uid_b)
             self.assertEqual(st, 200)
-            # 甲提交自家食谱
+            # 甲从菜谱库选一道菜，改编后加入家宴（生成家宴内版本）
+            src_id = self._insert_recipe("原版红烧肉", ["500克五花肉", "适量盐"],
+                                         ["焯水", "炖"], source="xcf", author="甲")
             st, d, _ = self.raw_call("POST", "/api/recipes", {
                 "event_id": eid, "name": "甲的红烧肉", "author": "甲", "servings": 1,
-                "ingredients": ["500克五花肉", "适量盐"], "steps": ["焯水", "炖"]}, uid=uid_a)
+                "ingredients": ["500克五花肉", "适量盐"], "steps": ["焯水", "炖"],
+                "from_recipe_id": src_id}, uid=uid_a)
             self.assertEqual(st, 200)
             rid = d["recipe_id"]
             self.assertTrue(next(x for x in d["dishes"] if x["recipe_id"] == rid)["can_edit"])
+            # 改编版本不进入全局食谱库
+            st, sr_loc, _ = self.raw_call(
+                "GET", "/api/recipes/search?q=" + urllib.parse.quote("甲的红烧肉"), uid=uid_a)
+            self.assertNotIn("甲的红烧肉", [x["name"] for x in sr_loc["results"]])
             # 乙（同家宴成员但不是提交者）看不到编辑入口、也改不了
             st, d, _ = self.raw_call("GET", f"/api/state?event_id={eid}", uid=uid_b)
             self.assertFalse(next(x for x in d["dishes"] if x["recipe_id"] == rid)["can_edit"])
@@ -1061,6 +1108,113 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(st, 403)
         finally:
             J.STATIC_IMG_DIR = old_img
+
+    def test_z3_edit_direct_xcf_dish_creates_event_copy(self):
+        st, _, uid_a = self.raw_call("GET", "/api/state")
+        st, d, _ = self.raw_call("POST", "/api/events", {
+            "name": "直加菜宴", "date": "2026-12-30", "nickname": "甲"}, uid=uid_a)
+        self.assertEqual(st, 200)
+        eid = d["event"]["id"]
+        token = d["event"]["invite_token"]
+        st, _, uid_b = self.raw_call("GET", "/api/state")
+        st, _, _ = self.raw_call("POST", "/api/join", {
+            "token": token, "nickname": "乙"}, uid=uid_b)
+        self.assertEqual(st, 200)
+        detail = {
+            "id": "900003", "name": "对外原谱", "desc": "原简介", "author": "原作者",
+            "author_avatar": "/img/xcf/900003/author.webp", "cover": "/img/xcf/900003/cover.webp",
+            "ingredients": ["500克五花肉"],
+            "ingredients_detail": [{"name": "五花肉", "amount": "500克"}],
+            "steps": ["第一步", "第二步"],
+            "step_images": ["/img/xcf/900003/s1.webp", "/img/xcf/900003/s2.webp"],
+            "tips": "原小贴士", "score": "9.1", "stats": {"cooked": "88"},
+            "categories": ["家常菜"], "labels": [],
+            "url": "https://www.xiachufang.com/recipe/900003/",
+        }
+        xcf_id = self._insert_recipe(
+            "对外原谱", ["500克五花肉"], ["第一步", "第二步"], source="xcf",
+            detail=detail, author="原作者", desc="原简介",
+            image="/img/xcf/900003/cover.webp", heat=88)
+        st, d, _ = self.raw_call("POST", f"/api/events/{eid}/dishes", {
+            "recipe_id": xcf_id, "servings": 1, "added_by": "甲"}, uid=uid_a)
+        self.assertEqual(st, 200)
+        dish_id = d["dishes"][0]["dish_id"]
+        self.assertEqual(d["dishes"][0]["edit_mode"], "adapt")
+        self.assertTrue(d["dishes"][0]["can_edit"])
+        # 甲编辑直接加入的下厨房菜：保存为当前家宴的自家版本，替换菜单里这道菜
+        st, d, _ = self.raw_call("POST", "/api/recipes", {
+            "event_id": eid, "name": "我家原谱", "servings": 2,
+            "ingredients": ["300克五花肉", "2个鸡蛋"],
+            "steps": ["新步骤一", "新步骤二", "新步骤三"],
+            "from_recipe_id": xcf_id, "replace_dish_id": dish_id,
+            "description": "家宴版简介", "tips": "家宴版贴士",
+            "step_images": ["/img/xcf/900003/s1.webp", "", "/img/xcf/900003/s2.webp"]},
+            uid=uid_a)
+        self.assertEqual(st, 200, d)
+        new_rid = d["recipe_id"]
+        self.assertNotEqual(new_rid, xcf_id)
+        self.assertEqual(len(d["dishes"]), 1)
+        dish = d["dishes"][0]
+        self.assertEqual(dish["dish_id"], dish_id)
+        self.assertEqual(dish["recipe_id"], new_rid)
+        self.assertEqual(dish["name"], "我家原谱")
+        self.assertEqual(dish["servings"], 2)
+        self.assertEqual(dish["edit_mode"], "update")
+        self.assertTrue(dish["can_edit"])
+        # 原下厨房菜谱完全未被改动
+        st, orig, _ = self.raw_call("GET", f"/api/recipes/{xcf_id}", uid=uid_a)
+        self.assertEqual(orig["name"], "对外原谱")
+        self.assertEqual(orig["description"], "原简介")
+        self.assertEqual(orig["steps"], ["第一步", "第二步"])
+        self.assertEqual(orig["detail"]["tips"], "原小贴士")
+        self.assertEqual(orig["detail"]["step_images"],
+                         ["/img/xcf/900003/s1.webp", "/img/xcf/900003/s2.webp"])
+        # 改编版不进全局食谱库；原谱仍在库里且可被其他人搜到
+        st, sres, _ = self.raw_call(
+            "GET", "/api/recipes/search?q=" + urllib.parse.quote("我家原谱"), uid=uid_a)
+        self.assertNotIn("我家原谱", [x["name"] for x in sres["results"]])
+        st, sres2, _ = self.raw_call(
+            "GET", "/api/recipes/search?q=" + urllib.parse.quote("对外原谱"), uid=uid_b)
+        self.assertTrue(any(x["name"] == "对外原谱" and x["source"] == "xcf"
+                            for x in sres2["results"]))
+        # 家宴版本保留原谱未改字段（评分/作者/头像等）
+        st, det, _ = self.raw_call("GET", f"/api/recipes/{new_rid}", uid=uid_a)
+        self.assertEqual(det["detail"]["rating"], "9.1")
+        self.assertEqual(det["author"], "原作者")
+        self.assertEqual(det["description"], "家宴版简介")
+        self.assertEqual(det["detail"]["tips"], "家宴版贴士")
+        self.assertEqual(det["detail"]["author_avatar"], "/img/xcf/900003/author.webp")
+        # 已变为甲的家宴版本：乙不能编辑/替换
+        st, st_b, _ = self.raw_call("GET", f"/api/state?event_id={eid}", uid=uid_b)
+        dish_b = next(x for x in st_b["dishes"] if x["dish_id"] == dish_id)
+        self.assertFalse(dish_b["can_edit"])
+        self.assertEqual(dish_b["edit_mode"], "")
+        st, err, _ = self.raw_call("POST", "/api/recipes", {
+            "event_id": eid, "name": "乙抢改", "ingredients": ["1个鸡蛋"],
+            "steps": ["x"], "from_recipe_id": new_rid, "replace_dish_id": dish_id},
+            uid=uid_b)
+        self.assertEqual(st, 403)
+        # 甲再改步骤（删中间一步）并对齐步骤图
+        st, d, _ = self.raw_call("POST", f"/api/recipes/{new_rid}", {
+            "event_id": eid, "name": "我家原谱",
+            "ingredients": ["300克五花肉", "2个鸡蛋"],
+            "steps": ["新步骤一", "新步骤三"],
+            "step_images": ["/img/xcf/900003/s1.webp", "/img/xcf/900003/s2.webp"]},
+            uid=uid_a)
+        self.assertEqual(st, 200, d)
+        st, det, _ = self.raw_call("GET", f"/api/recipes/{new_rid}", uid=uid_a)
+        self.assertEqual(det["steps"], ["新步骤一", "新步骤三"])
+        self.assertEqual(det["detail"]["step_images"],
+                         ["/img/xcf/900003/s1.webp", "/img/xcf/900003/s2.webp"])
+        # 只改某步文字、不动图片：step_images 原样保留
+        st, d, _ = self.raw_call("POST", f"/api/recipes/{new_rid}", {
+            "event_id": eid, "name": "我家原谱",
+            "ingredients": ["300克五花肉", "2个鸡蛋"],
+            "steps": ["改过的步骤一", "新步骤三"]}, uid=uid_a)
+        self.assertEqual(st, 200)
+        st, det, _ = self.raw_call("GET", f"/api/recipes/{new_rid}", uid=uid_a)
+        self.assertEqual(det["detail"]["step_images"],
+                         ["/img/xcf/900003/s1.webp", "/img/xcf/900003/s2.webp"])
 
     def test_z_edit_cover_tips_desc_step_images_and_upload(self):
         import base64

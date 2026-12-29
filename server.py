@@ -1319,7 +1319,7 @@ def _update_recipe_detail(orig, ings: list[str], steps: list[str],
             changed = True
         if steps != orig_steps:
             d["steps"] = steps
-            if not si_in:
+            if not si_in and len(steps) != len(orig_steps):
                 si = d.get("step_images") or []
                 d["step_images"] = [si[i] if i < len(si) else "" for i in range(len(steps))]
             if d.get("_card_only") and steps:
@@ -1625,8 +1625,8 @@ def search_recipes(conn: sqlite3.Connection, q: str, limit: int = 20,
             ids = _app_search_ids(conn, nm) or []
             if not ids:
                 r = conn.execute(
-                    "SELECT * FROM recipes WHERE name=?"
-                    " ORDER BY (detail_json IS NOT NULL) DESC, source='local' DESC, id ASC LIMIT 1",
+                    "SELECT * FROM recipes WHERE source='xcf' AND name=?"
+                    " ORDER BY (detail_json IS NOT NULL) DESC, id ASC LIMIT 1",
                     (nm,)).fetchone()
                 if r:
                     ids = [r["id"]]
@@ -1671,8 +1671,8 @@ def _local_scored(conn: sqlite3.Connection, q: str, allowed_events=None):
     scored = []
     for d in docs:
         rid, src, name, dish, ings_l, heat, _rating_v, owner_ev, has_detail = d
-        if src == "local" and owner_ev not in allowed:
-            continue
+        if src == "local":
+            continue  # 家宴内改编/投稿的食谱只在当前家宴菜单使用，不进全局食谱库
         score = 0.0
         ok = True
         any_hit = False
@@ -1756,11 +1756,10 @@ def _search_local_fallback(conn: sqlite3.Connection, q: str, limit: int = 20,
         out, seen = [], set()
         for nm in SAMPLE_NAMES:
             r = conn.execute(
-                "SELECT * FROM recipes WHERE name=?"
-                " ORDER BY (detail_json IS NOT NULL) DESC, source='local' DESC, id ASC LIMIT 1",
+                "SELECT * FROM recipes WHERE source='xcf' AND name=?"
+                " ORDER BY (detail_json IS NOT NULL) DESC, id ASC LIMIT 1",
                 (nm,)).fetchone()
-            if r and r["id"] not in seen and (
-                    r["source"] == "xcf" or r["owner_event_id"] in allowed):
+            if r and r["id"] not in seen:
                 seen.add(r["id"])
                 out.append(r)
         if len(out) < 12:
@@ -1961,13 +1960,18 @@ def list_dishes(conn, event_id: int, viewer_uid: str | None = None) -> list[dict
         " WHERE d.event_id=? ORDER BY d.id ASC", (event_id,)).fetchall()
     out = []
     for r in rows:
-        can_edit = bool(viewer_uid and r["source"] == "local" and r["owner_uid"]
-                        and r["owner_uid"] == viewer_uid)
+        if viewer_uid and r["source"] == "xcf":
+            edit_mode = "adapt"  # 直接加入的下厨房菜：可另存为家宴自家版本，不改主页原谱
+        elif (viewer_uid and r["source"] == "local" and r["owner_uid"]
+              and r["owner_uid"] == viewer_uid):
+            edit_mode = "update"
+        else:
+            edit_mode = ""
         out.append({"dish_id": r["dish_id"], "recipe_id": r["recipe_id"],
                     "source": r["source"], "name": r["name"], "dish": r["dish"],
                     "author": r["author"], "servings": r["servings"],
                     "added_by": r["added_by"], "created_at": r["created_at"],
-                    "can_edit": can_edit,
+                    "can_edit": bool(edit_mode), "edit_mode": edit_mode,
                     "ingredients": json.loads(r["ingredients"]),
                     "steps": json.loads(r["steps"])})
     return out
@@ -2680,6 +2684,7 @@ class Handler(BaseHTTPRequestHandler):
                 steps = self._clean_list(data.get("steps"), 60, 600)
                 eid = _int(data.get("event_id"))
                 src_id = _int(data.get("from_recipe_id"))
+                replace_dish_id = _int(data.get("replace_dish_id"))
                 try:
                     servings = float(data.get("servings") or 1)
                 except Exception:
@@ -2690,6 +2695,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(400, "至少填 1 条食材（每行一条，如：500克五花肉）")
                 if not (0.25 <= servings <= 50):
                     return self._err(400, "份数需在 0.25–50 之间")
+                if not src_id:
+                    return self._err(403, "已关闭自行新增食谱，请从菜谱库选一道菜编辑后加入家宴")
                 uid = self._uid(False)
                 if not uid or eid is None:
                     return self._err(403, "请先创建或加入家宴")
@@ -2705,6 +2712,20 @@ class Handler(BaseHTTPRequestHandler):
                                     and not get_member(conn, orig["owner_event_id"], uid)):
                         conn.close()
                         return self._err(404, "原食谱不存在")
+                replace_dish = None
+                if replace_dish_id:
+                    replace_dish = conn.execute(
+                        "SELECT * FROM event_dishes WHERE id=? AND event_id=?",
+                        (replace_dish_id, eid)).fetchone()
+                    if not replace_dish:
+                        conn.close()
+                        return self._err(404, "家宴里没有这道菜")
+                    if not orig or replace_dish["recipe_id"] != orig["id"]:
+                        conn.close()
+                        return self._err(400, "替换目标与原食谱不一致")
+                    if orig["source"] == "local" and orig["owner_uid"] != uid:
+                        conn.close()
+                        return self._err(403, "只有提交者可以编辑这道食谱")
                 desc_in = "description" in data
                 desc = self._clean_str(data.get("description"), 200)
                 tips_in = "tips" in data
@@ -2748,14 +2769,21 @@ class Handler(BaseHTTPRequestHandler):
                      image, detail_json, adapted_from, uid, eid, heat))
                 rid = cur.lastrowid
                 _upsert_search_doc(conn, rid)
-                conn.execute(
-                    "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
-                    " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
-                    " servings=excluded.servings, added_by=excluded.added_by",
-                    (eid, rid, servings, mem["nickname"], _now()))
+                if replace_dish:
+                    conn.execute(
+                        "UPDATE event_dishes SET recipe_id=?, servings=?, added_by=? WHERE id=?",
+                        (rid, servings,
+                         replace_dish["added_by"] or mem["nickname"], replace_dish["id"]))
+                else:
+                    conn.execute(
+                        "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
+                        " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+                        " servings=excluded.servings, added_by=excluded.added_by",
+                        (eid, rid, servings, mem["nickname"], _now()))
                 self._audit(conn, uid, "recipe_submit", eid,
                             f"投稿「{name}」{len(ings)} 样食材"
-                            + (f"（改编自 #{orig['id']}）" if orig else ""), mem["nickname"])
+                            + (f"（改编自 #{orig['id']}）" if orig else "")
+                            + ("（替换家宴原菜）" if replace_dish else ""), mem["nickname"])
                 conn.commit()
                 payload = event_payload(conn, eid, uid)
                 conn.close()
@@ -2793,6 +2821,9 @@ class Handler(BaseHTTPRequestHandler):
                     conn.close()
                     return self._err(403, "只有提交者可以编辑这道食谱")
                 eid = _int(data.get("event_id")) or _int(orig["owner_event_id"])
+                if orig["owner_event_id"] and eid != orig["owner_event_id"]:
+                    conn.close()
+                    return self._err(403, "这道菜只属于原家宴，不能带到其它家宴")
                 mem = get_member(conn, eid, uid) if eid else None
                 if not mem:
                     conn.close()
@@ -2848,7 +2879,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(403, "没有权限访问这个家宴")
                 rec = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone() if rid else None
                 if not rec or (rec["source"] == "local"
-                               and not get_member(conn, rec["owner_event_id"], uid)):
+                               and (rec["owner_event_id"] != eid
+                                    or not get_member(conn, rec["owner_event_id"], uid))):
                     conn.close()
                     return self._err(404, "食谱不存在")
                 conn.execute(
