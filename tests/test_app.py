@@ -978,6 +978,169 @@ class ApiTest(unittest.TestCase):
         finally:
             c.close()
 
+    def test_z2_edit_submitted_recipe_by_submitter_only(self):
+        import base64
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lz1cAAAAAElFTkSuQmCC")
+        imgdir = tempfile.mkdtemp(prefix="jiayan-up2-")
+        old_img = J.STATIC_IMG_DIR
+        J.STATIC_IMG_DIR = imgdir
+        try:
+            st, _, uid_a = self.raw_call("GET", "/api/state")
+            self.assertEqual(st, 200)
+            st, d, _ = self.raw_call("POST", "/api/events", {
+                "name": "甲乙宴", "date": "2026-12-30", "nickname": "甲"}, uid=uid_a)
+            self.assertEqual(st, 200)
+            eid = d["event"]["id"]
+            token = d["event"]["invite_token"]
+            st, _, uid_b = self.raw_call("GET", "/api/state")
+            st, d, _ = self.raw_call("POST", "/api/join", {
+                "token": token, "nickname": "乙"}, uid=uid_b)
+            self.assertEqual(st, 200)
+            # 甲提交自家食谱
+            st, d, _ = self.raw_call("POST", "/api/recipes", {
+                "event_id": eid, "name": "甲的红烧肉", "author": "甲", "servings": 1,
+                "ingredients": ["500克五花肉", "适量盐"], "steps": ["焯水", "炖"]}, uid=uid_a)
+            self.assertEqual(st, 200)
+            rid = d["recipe_id"]
+            self.assertTrue(next(x for x in d["dishes"] if x["recipe_id"] == rid)["can_edit"])
+            # 乙（同家宴成员但不是提交者）看不到编辑入口、也改不了
+            st, d, _ = self.raw_call("GET", f"/api/state?event_id={eid}", uid=uid_b)
+            self.assertFalse(next(x for x in d["dishes"] if x["recipe_id"] == rid)["can_edit"])
+            st, err, _ = self.raw_call("POST", f"/api/recipes/{rid}", {
+                "event_id": eid, "name": "乙改的", "ingredients": ["500克五花肉"],
+                "steps": ["x"]}, uid=uid_b)
+            self.assertEqual(st, 403)
+            # 甲上传封面并原地更新：菜名/食材/做法/份数/封面/描述/小贴士/步骤图
+            data_url = "data:image/png;base64," + base64.b64encode(png).decode()
+            st, up, _ = self.raw_call("POST", "/api/uploads", {"data_url": data_url}, uid=uid_a)
+            self.assertEqual(st, 200)
+            st, d, _ = self.raw_call("POST", f"/api/recipes/{rid}", {
+                "event_id": eid, "name": "甲的红烧肉（改良）", "servings": 2,
+                "ingredients": ["300克五花肉", "2个鸡蛋"], "steps": ["切块", "炖 40 分钟"],
+                "description": "我家的做法", "tips": "少油更香", "image": up["url"],
+                "step_images": [up["url"], ""]}, uid=uid_a)
+            self.assertEqual(st, 200, d)
+            self.assertEqual(d["recipe_id"], rid)
+            dish = next(x for x in d["dishes"] if x["recipe_id"] == rid)
+            self.assertEqual(dish["name"], "甲的红烧肉（改良）")
+            self.assertEqual(dish["servings"], 2)
+            self.assertTrue(dish["can_edit"])
+            st, det, _ = self.raw_call("GET", f"/api/recipes/{rid}", uid=uid_a)
+            self.assertEqual(det["name"], "甲的红烧肉（改良）")
+            self.assertEqual(det["author"], "甲")
+            self.assertEqual(det["image"], up["url"])
+            self.assertEqual(det["description"], "我家的做法")
+            self.assertEqual(det["detail"]["tips"], "少油更香")
+            self.assertEqual(det["detail"]["step_images"], [up["url"], ""])
+            self.assertEqual({x["name"] for x in det["detail"]["ingredients_detail"]},
+                             {"五花肉", "鸡蛋"})
+            # 汇总按新食材 ×2 份更新
+            st, agg, _ = self.raw_call("GET", f"/api/events/{eid}/ingredients", uid=uid_a)
+            items = {it["key"]: it for it in agg["items"]}
+            self.assertEqual(items["五花肉"]["qty_text"], "600 g")
+            self.assertEqual(items["鸡蛋"]["qty_text"], "4 个")
+            # 再改菜名但不传富文本字段：封面/小贴士/步骤图/描述原样保留
+            st, d, _ = self.raw_call("POST", f"/api/recipes/{rid}", {
+                "event_id": eid, "name": "甲的红烧肉（终版）",
+                "ingredients": ["300克五花肉", "2个鸡蛋"], "steps": ["切块", "炖 40 分钟"]},
+                uid=uid_a)
+            self.assertEqual(st, 200)
+            st, det, _ = self.raw_call("GET", f"/api/recipes/{rid}", uid=uid_a)
+            self.assertEqual(det["image"], up["url"])
+            self.assertEqual(det["description"], "我家的做法")
+            self.assertEqual(det["detail"]["tips"], "少油更香")
+            self.assertEqual(det["detail"]["step_images"], [up["url"], ""])
+            self.assertEqual(det["detail"]["ingredients_detail"][0]["amount"], "300g")
+            # 下厨房原谱（source=xcf）不能被当本地食谱编辑
+            st, sr, _ = self.raw_call("GET", "/api/recipes/search?q=" + urllib.parse.quote("红烧肉"), uid=uid_a)
+            xcf_id = next(x["id"] for x in sr["results"] if x["source"] == "xcf")
+            st, err, _ = self.raw_call("POST", f"/api/recipes/{xcf_id}", {
+                "event_id": eid, "name": "改原谱", "ingredients": ["1个鸡蛋"], "steps": ["x"]},
+                uid=uid_a)
+            self.assertEqual(st, 403)
+        finally:
+            J.STATIC_IMG_DIR = old_img
+
+    def test_z_edit_cover_tips_desc_step_images_and_upload(self):
+        import base64
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lz1cAAAAAElFTkSuQmCC")
+        imgdir = tempfile.mkdtemp(prefix="jiayan-up-")
+        old_img = J.STATIC_IMG_DIR
+        J.STATIC_IMG_DIR = imgdir
+        try:
+            st, ev = self.call("POST", "/api/events",
+                               {"name": "富文本宴", "date": "2026-12-30", "nickname": "阿图"})
+            self.assertEqual(st, 200)
+            eid = ev["event"]["id"]
+            src = {
+                "id": "900002", "name": "原版图文菜", "desc": "原描述", "author": "原作者",
+                "author_avatar": "/img/xcf/900002/author.webp",
+                "cover": "/img/xcf/900002/cover.webp",
+                "ingredients": ["500克五花肉"], "steps": ["第一步", "第二步"],
+                "ingredients_detail": [{"name": "五花肉", "amount": "500克"}],
+                "step_images": ["/img/xcf/900002/s1.webp", "/img/xcf/900002/s2.webp"],
+                "tips": "原小贴士", "score": "8.7", "stats": {"cooked": "50"},
+                "categories": ["家常菜"], "labels": [], "url": "https://www.xiachufang.com/recipe/900002/",
+            }
+            conn = J.connect()
+            cur = conn.execute(
+                "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
+                "search_blob,created_at,xcf_id,image,detail_json,heat)"
+                " VALUES('xcf',?,?,?,?,?,?,?,?,?,?,?,?)",
+                ("原版图文菜", "", "原描述", "原作者",
+                 json.dumps(src["ingredients"], ensure_ascii=False),
+                 json.dumps(src["steps"], ensure_ascii=False), "原版图文菜", "2026-12-30 00:00:00",
+                 "900002", "/img/xcf/900002/cover.webp", json.dumps(src, ensure_ascii=False), 50))
+            rid = cur.lastrowid
+            J._rebuild_search_docs(conn)
+            J._invalidate_cache()
+            conn.close()
+            # 上传图片（受限站内路径 + 真实落盘可访问）
+            data_url = "data:image/png;base64," + base64.b64encode(png).decode()
+            st, up = self.call("POST", "/api/uploads", {"data_url": data_url})
+            self.assertEqual(st, 200)
+            self.assertTrue(up["url"].startswith("/img/uploads/"))
+            self.assertTrue(up["url"].endswith(".png"))
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{up['url']}") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(resp.headers.get("Content-Type"), "image/png")
+                self.assertTrue(resp.read().startswith(b"\x89PNG"))
+            new_img = up["url"]
+            # 安全校验：外链 / javascript / 路径穿越一律拒绝
+            for bad in ("https://evil/x.jpg", "javascript:alert(1)", "/img/../secret"):
+                st, r = self.call("POST", "/api/recipes", {
+                    "event_id": eid, "name": "坏图菜", "author": "阿图", "servings": 1,
+                    "ingredients": ["1个鸡蛋"], "steps": ["炒"], "from_recipe_id": rid,
+                    "image": bad})
+                self.assertEqual(st, 400)
+            # 非法步骤图同样拒绝
+            st, r = self.call("POST", "/api/recipes", {
+                "event_id": eid, "name": "坏步骤图", "author": "阿图", "servings": 1,
+                "ingredients": ["1个鸡蛋"], "steps": ["炒"], "from_recipe_id": rid,
+                "step_images": ["https://evil/x.jpg"]})
+            self.assertEqual(st, 400)
+            # 保存：改封面/小贴士/描述/步骤图文字，未改字段（评分/头像/原帖等）保留
+            st, d = self.call("POST", "/api/recipes", {
+                "event_id": eid, "name": "改过的图文菜", "author": "阿图", "servings": 1,
+                "ingredients": ["500克五花肉"], "steps": ["第一步", "第二步"],
+                "from_recipe_id": rid, "image": new_img,
+                "description": "新描述", "tips": "新小贴士\n第二行",
+                "step_images": [new_img, ""]})
+            self.assertEqual(st, 200, d)
+            st, det = self.call("GET", f"/api/recipes/{d['recipe_id']}")
+            self.assertEqual(det["image"], new_img)
+            self.assertEqual(det["description"], "新描述")
+            self.assertEqual(det["detail"]["tips"], "新小贴士\n第二行")
+            self.assertEqual(det["detail"]["step_images"], [new_img, ""])
+            self.assertEqual(det["detail"]["rating"], "8.7")
+            self.assertEqual(det["detail"]["author_avatar"], "/img/xcf/900002/author.webp")
+            self.assertEqual(det["detail"]["url"], "https://www.xiachufang.com/recipe/900002/")
+            self.assertEqual(det["author"], "原作者")
+        finally:
+            J.STATIC_IMG_DIR = old_img
+
 
 import urllib.parse  # noqa: E402
 

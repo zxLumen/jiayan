@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import hmac
@@ -57,7 +58,19 @@ ADMIN_PASS = os.environ.get("JIAYAN_ADMIN_PASS", "demo123")
 HOST = os.environ.get("JIAYAN_HOST", "127.0.0.1")
 PORT = int(os.environ.get("JIAYAN_PORT", "8101"))
 MAX_BODY = 64 * 1024
+MAX_UPLOAD_BODY = 8 * 1024 * 1024
 MAX_LIMIT = 30
+IMG_PATH_RE = re.compile(r"^/img/[A-Za-z0-9_./-]+$")
+
+
+def _clean_img_path(v):
+    """图片地址只允许站内 /img/... 路径；空串表示无图；不合法返回 None。"""
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    if len(s) > 200 or ".." in s or not IMG_PATH_RE.match(s):
+        return None
+    return s
 
 # ---------------------------------------------------------------------------
 # 食材解析
@@ -1276,6 +1289,73 @@ def _detail_from_edited_ingredients(lines: list[str]) -> list[dict]:
     return normalize_detail_ingredients(pairs)
 
 
+def _update_recipe_detail(orig, ings: list[str], steps: list[str],
+                          tips_in: bool, tips: str, si_in: bool, raw_si,
+                          img_in: bool, image):
+    """按字段级比较更新 detail_json 与封面图；未改动的字段原样保留。
+
+    返回 (detail_json, image, error_msg_or_None)。
+    """
+    orig_ings = [str(x).strip() for x in json.loads(orig["ingredients"] or "[]")
+                 if str(x).strip()]
+    orig_steps = [str(x).strip() for x in json.loads(orig["steps"] or "[]")
+                  if str(x).strip()]
+    orig_dj = orig["detail_json"]
+    d = None
+    if orig_dj:
+        try:
+            tmp = json.loads(orig_dj)
+            if isinstance(tmp, dict):
+                d = tmp
+        except Exception:
+            d = None
+    if d is None and (tips_in or si_in):
+        d = {"ingredients": orig_ings, "steps": orig_steps}
+    changed = False
+    if d is not None:
+        if ings != orig_ings:
+            d["ingredients"] = ings
+            d["ingredients_detail"] = _detail_from_edited_ingredients(ings)
+            changed = True
+        if steps != orig_steps:
+            d["steps"] = steps
+            if not si_in:
+                si = d.get("step_images") or []
+                d["step_images"] = [si[i] if i < len(si) else "" for i in range(len(steps))]
+            if d.get("_card_only") and steps:
+                d["_card_only"] = False
+            changed = True
+        if tips_in:
+            new_tips = str(tips or "")
+            if new_tips != (d.get("tips") or ""):
+                d["tips"] = new_tips
+                changed = True
+        if si_in:
+            if not isinstance(raw_si, list):
+                return None, None, "步骤图格式不正确"
+            cleaned = []
+            for x in raw_si[:60]:
+                v = _clean_img_path(x)
+                if v is None:
+                    return None, None, "图片地址不合法"
+                cleaned.append(v)
+            cleaned = (cleaned + [""] * len(steps))[:len(steps)]
+            if cleaned != (d.get("step_images") or []):
+                d["step_images"] = cleaned
+                changed = True
+        detail_json = (json.dumps(d, ensure_ascii=False)
+                       if changed or not orig_dj else orig_dj)
+    else:
+        detail_json = orig_dj
+    out_image = orig["image"] or ""
+    if img_in:
+        new_img = _clean_img_path(image)
+        if new_img is None:
+            return None, None, "图片地址不合法"
+        out_image = new_img
+    return detail_json, out_image, None
+
+
 def detail_lines_from_ingredients(pairs: list[dict]) -> list[str]:
     """把清洗后的「名称/用量」拼成采购汇总用的文本行。"""
     lines = []
@@ -1873,18 +1953,21 @@ def account_public(acc) -> dict:
             "created_at": acc["created_at"], "last_login_at": acc["last_login_at"] or ""}
 
 
-def list_dishes(conn, event_id: int) -> list[dict]:
+def list_dishes(conn, event_id: int, viewer_uid: str | None = None) -> list[dict]:
     rows = conn.execute(
         "SELECT d.id dish_id, d.servings, d.added_by, d.created_at, r.id recipe_id, r.source,"
-        " r.name, r.dish, r.author, r.ingredients, r.steps"
+        " r.name, r.dish, r.author, r.ingredients, r.steps, r.owner_uid"
         " FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
         " WHERE d.event_id=? ORDER BY d.id ASC", (event_id,)).fetchall()
     out = []
     for r in rows:
+        can_edit = bool(viewer_uid and r["source"] == "local" and r["owner_uid"]
+                        and r["owner_uid"] == viewer_uid)
         out.append({"dish_id": r["dish_id"], "recipe_id": r["recipe_id"],
                     "source": r["source"], "name": r["name"], "dish": r["dish"],
                     "author": r["author"], "servings": r["servings"],
                     "added_by": r["added_by"], "created_at": r["created_at"],
+                    "can_edit": can_edit,
                     "ingredients": json.loads(r["ingredients"]),
                     "steps": json.loads(r["steps"])})
     return out
@@ -1916,7 +1999,7 @@ def my_event_ids(conn, uid: str) -> list[int]:
 def event_payload(conn, event_id: int, uid: str) -> dict:
     ev = get_event_or_404(conn, event_id)
     member = get_member(conn, event_id, uid)
-    dishes = list_dishes(conn, event_id)
+    dishes = list_dishes(conn, event_id, uid)
     events = [{"id": r["id"], "name": r["name"], "date": r["date"], "role": r["role"]}
               for r in my_events(conn, uid)]
     ev_public = {"id": ev["id"], "name": ev["name"], "date": ev["date"],
@@ -2117,7 +2200,7 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, status: int, msg: str):
         self._json(status, {"error": msg})
 
-    def _body_json(self):
+    def _body_json(self, max_bytes: int = MAX_BODY):
         if getattr(self, "_body_raw", None) is not None:
             raw = self._body_raw
             self._body_raw = raw
@@ -2129,7 +2212,8 @@ class Handler(BaseHTTPRequestHandler):
             if n <= 0:
                 self._body_raw = b""
                 return {}
-            if n > MAX_BODY:
+            if n > max_bytes:
+                self.close_connection = True
                 raise ValueError("请求体过大")
             raw = self.rfile.read(n)
             self._body_raw = raw
@@ -2545,6 +2629,49 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
                 return self._json(200, payload)
 
+            if method == "POST" and path == "/api/uploads":
+                data = self._body_json(MAX_UPLOAD_BODY)
+                uid = self._uid(False)
+                if not uid:
+                    return self._err(403, "请先登录")
+                conn = connect()
+                known = conn.execute("SELECT 1 FROM visitors WHERE uid=?", (uid,)).fetchone()
+                conn.close()
+                if not known:
+                    return self._err(403, "请先登录")
+                data_url = str(data.get("data_url") or "")
+                m = re.match(
+                    r"^data:(image/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\r\n]+)$",
+                    data_url)
+                if not m:
+                    return self._err(400, "图片格式不支持，请用 JPG/PNG/WebP")
+                mime = m.group(1)
+                try:
+                    raw = base64.b64decode(m.group(2))
+                except Exception:
+                    return self._err(400, "图片内容无法解析")
+                if not raw:
+                    return self._err(400, "图片内容为空")
+                if len(raw) > 4 * 1024 * 1024:
+                    return self._err(413, "图片太大，请压缩到 4MB 以内")
+                if mime in ("image/jpeg", "image/jpg"):
+                    ext = "jpg"
+                    ok = raw[:3] == b"\xff\xd8\xff"
+                elif mime == "image/png":
+                    ext = "png"
+                    ok = raw[:8] == b"\x89PNG\r\n\x1a\n"
+                else:
+                    ext = "webp"
+                    ok = raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+                if not ok:
+                    return self._err(400, "图片文件与格式不符")
+                up_dir = os.path.join(STATIC_IMG_DIR, "uploads")
+                os.makedirs(up_dir, exist_ok=True)
+                fn = f"{uid[:6]}-{secrets.token_hex(8)}.{ext}"
+                with open(os.path.join(up_dir, fn), "wb") as f:
+                    f.write(raw)
+                return self._json(200, {"url": "/img/uploads/" + fn})
+
             if method == "POST" and path == "/api/recipes":
                 data = self._body_json()
                 name = self._clean_str(data.get("name"), 40)
@@ -2578,7 +2705,12 @@ class Handler(BaseHTTPRequestHandler):
                                     and not get_member(conn, orig["owner_event_id"], uid)):
                         conn.close()
                         return self._err(404, "原食谱不存在")
+                desc_in = "description" in data
                 desc = self._clean_str(data.get("description"), 200)
+                tips_in = "tips" in data
+                img_in = "image" in data
+                si_in = "step_images" in data
+                tips_val = self._clean_str(data.get("tips"), 2000) if tips_in else ""
                 detail_json = None
                 dish = ""
                 image = ""
@@ -2587,35 +2719,23 @@ class Handler(BaseHTTPRequestHandler):
                 if orig:
                     adapted_from = orig["id"]
                     # 未编辑字段原样保留：图片/作者/描述/菜系/热度/详情（小贴士、步骤图、评分、原帖链接等）
-                    image = orig["image"] or ""
                     dish = orig["dish"] or ""
                     author = orig["author"] or author
-                    desc = desc or orig["description"] or ""
+                    if not desc_in:
+                        desc = orig["description"] or ""
                     heat = orig["heat"] or 0
-                    orig_dj = orig["detail_json"]
-                    if orig_dj:
-                        try:
-                            d = json.loads(orig_dj)
-                        except Exception:
-                            d = None
-                        if isinstance(d, dict):
-                            orig_ings = [str(x).strip() for x in json.loads(orig["ingredients"] or "[]")
-                                         if str(x).strip()]
-                            orig_steps = [str(x).strip() for x in json.loads(orig["steps"] or "[]")
-                                          if str(x).strip()]
-                            if ings != orig_ings:
-                                d["ingredients"] = ings
-                                d["ingredients_detail"] = _detail_from_edited_ingredients(ings)
-                            if steps != orig_steps:
-                                d["steps"] = steps
-                                si = d.get("step_images") or []
-                                d["step_images"] = [si[i] if i < len(si) else ""
-                                                    for i in range(len(steps))]
-                                if d.get("_card_only") and steps:
-                                    d["_card_only"] = False
-                            detail_json = json.dumps(d, ensure_ascii=False)
-                        else:
-                            detail_json = orig_dj
+                    detail_json, image, err = _update_recipe_detail(
+                        orig, ings, steps, tips_in, tips_val, si_in,
+                        data.get("step_images"), img_in, data.get("image"))
+                    if err:
+                        conn.close()
+                        return self._err(400, err)
+                elif img_in:
+                    new_img = _clean_img_path(data.get("image"))
+                    if new_img is None:
+                        conn.close()
+                        return self._err(400, "图片地址不合法")
+                    image = new_img
                 blob = " ".join([name, desc, author, " ".join(ings), " ".join(steps)]).lower()[:4000]
                 cur = conn.execute(
                     "INSERT INTO recipes(source,name,dish,description,author,ingredients,steps,"
@@ -2636,6 +2756,75 @@ class Handler(BaseHTTPRequestHandler):
                 self._audit(conn, uid, "recipe_submit", eid,
                             f"投稿「{name}」{len(ings)} 样食材"
                             + (f"（改编自 #{orig['id']}）" if orig else ""), mem["nickname"])
+                conn.commit()
+                payload = event_payload(conn, eid, uid)
+                conn.close()
+                return self._json(200, {"recipe_id": rid, **payload})
+
+            m = re.match(r"^/api/recipes/(\d+)$", path)
+            if method == "POST" and m:
+                rid = int(m.group(1))
+                data = self._body_json()
+                name = self._clean_str(data.get("name"), 40)
+                ings = self._clean_list(data.get("ingredients"), 40, 80)
+                steps = self._clean_list(data.get("steps"), 60, 600)
+                if not name:
+                    return self._err(400, "菜名不能为空")
+                if not ings:
+                    return self._err(400, "至少填 1 条食材（每行一条，如：500克五花肉）")
+                servings_val = None
+                if "servings" in data:
+                    try:
+                        servings_val = float(data.get("servings"))
+                    except Exception:
+                        return self._err(400, "份数不合法")
+                    if not (0.25 <= servings_val <= 50):
+                        return self._err(400, "份数需在 0.25–50 之间")
+                uid = self._uid(False)
+                if not uid:
+                    return self._err(403, "请先登录")
+                conn = connect()
+                orig = conn.execute("SELECT * FROM recipes WHERE id=?", (rid,)).fetchone()
+                if not orig:
+                    conn.close()
+                    return self._err(404, "食谱不存在")
+                if (orig["source"] != "local" or not orig["owner_uid"]
+                        or orig["owner_uid"] != uid):
+                    conn.close()
+                    return self._err(403, "只有提交者可以编辑这道食谱")
+                eid = _int(data.get("event_id")) or _int(orig["owner_event_id"])
+                mem = get_member(conn, eid, uid) if eid else None
+                if not mem:
+                    conn.close()
+                    return self._err(403, "没有权限访问这个家宴")
+                desc_in = "description" in data
+                desc = self._clean_str(data.get("description"), 200)
+                if not desc_in:
+                    desc = orig["description"] or ""
+                tips_in = "tips" in data
+                img_in = "image" in data
+                si_in = "step_images" in data
+                tips_val = self._clean_str(data.get("tips"), 2000) if tips_in else ""
+                detail_json, image, err = _update_recipe_detail(
+                    orig, ings, steps, tips_in, tips_val, si_in,
+                    data.get("step_images"), img_in, data.get("image"))
+                if err:
+                    conn.close()
+                    return self._err(400, err)
+                blob = " ".join([name, desc, orig["author"] or "", " ".join(ings),
+                                 " ".join(steps)]).lower()[:4000]
+                conn.execute(
+                    "UPDATE recipes SET name=?, description=?, ingredients=?, steps=?,"
+                    " search_blob=?, image=?, detail_json=? WHERE id=?",
+                    (name, desc, json.dumps(ings, ensure_ascii=False),
+                     json.dumps(steps, ensure_ascii=False), blob, image, detail_json, rid))
+                if servings_val is not None:
+                    conn.execute(
+                        "UPDATE event_dishes SET servings=? WHERE event_id=? AND recipe_id=?",
+                        (servings_val, eid, rid))
+                _upsert_search_doc(conn, rid)
+                self._audit(conn, uid, "recipe_edit", eid,
+                            f"编辑已提交食谱「{name}」{len(ings)} 样食材", mem["nickname"])
                 conn.commit()
                 payload = event_payload(conn, eid, uid)
                 conn.close()

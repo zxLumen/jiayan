@@ -112,6 +112,19 @@ textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 
 .edit-box label{display:block;font-size:12px;color:var(--muted);margin:8px 0 3px;font-weight:600}
 .edit-box input,.edit-box textarea{width:100%;border:1px solid var(--line);border-radius:8px;padding:7px 9px;font-size:14px;background:#fff}
 .edit-box textarea{min-height:70px;resize:vertical}
+.dish-edit{padding:4px 8px;font-size:12px}
+.edit-box .e-desc,.edit-box .e-tips{min-height:52px}
+.e-cover-box{width:100%;max-width:280px;aspect-ratio:16/10;border:1px dashed var(--line);border-radius:9px;background:#f6f2ec;display:flex;align-items:center;justify-content:center;overflow:hidden;margin-bottom:6px}
+.e-cover-box img{width:100%;height:100%;object-fit:cover;display:block}
+.e-noimg{font-size:12px;color:var(--muted)}
+.e-img-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.e-img-actions .btn{padding:5px 10px;font-size:12px}
+.e-step-imgs{display:flex;flex-direction:column;gap:6px;margin-top:4px}
+.e-step-row{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:8px;padding:6px 8px;background:#fff}
+.e-step-no{font-size:12px;color:var(--muted);min-width:44px}
+.e-step-thumb{width:64px;height:48px;border-radius:6px;background:#f1ece4;overflow:hidden;display:flex;align-items:center;justify-content:center;flex:none}
+.e-step-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.e-step-row .btn{padding:4px 8px;font-size:12px}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);background:#2a2320;color:#fff;padding:9px 16px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:.2s;max-width:90vw;z-index:99}
 #toast.show{opacity:.94;transform:translateX(-50%) translateY(0)}
 footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
@@ -267,6 +280,198 @@ async function api(path, opts){
     throw err;
   }
   return data;
+}
+async function uploadImageFile(file){
+  if(!file) return '';
+  if(!/^image\//.test(file.type || '')) throw new Error('请选择图片文件');
+  const dataUrl = await new Promise((res,rej)=>{
+    const fr = new FileReader();
+    fr.onload = ()=>res(String(fr.result||''));
+    fr.onerror = ()=>rej(new Error('读取图片失败'));
+    fr.readAsDataURL(file);
+  });
+  const img = await new Promise((res,rej)=>{
+    const im = new Image();
+    im.onload = ()=>res(im);
+    im.onerror = ()=>rej(new Error('图片无法解码，请换 JPG/PNG 格式'));
+    im.src = dataUrl;
+  });
+  const maxDim = 1600;
+  const scale = Math.min(1, maxDim / Math.max(img.naturalWidth || img.width || 1, img.naturalHeight || img.height || 1));
+  const w = Math.max(1, Math.round((img.naturalWidth || img.width || 1) * scale));
+  const h = Math.max(1, Math.round((img.naturalHeight || img.height || 1) * scale));
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  const out = cv.toDataURL('image/jpeg', 0.85);
+  const d = await api('/api/uploads', {method:'POST', body: JSON.stringify({data_url: out})});
+  return d.url;
+}
+function editCoverHtml(url){
+  return url ? `<img src="${esc(url)}" alt="封面">` : '<span class="e-noimg">暂无封面</span>';
+}
+function renderEditStepImgs(box){
+  const ta = box.querySelector('.e-steps'); if(!ta) return;
+  const st = ta.value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const n = st.length;
+  if(box._stepImgs.length < n) box._stepImgs = box._stepImgs.concat(Array(n - box._stepImgs.length).fill(''));
+  else if(box._stepImgs.length > n) box._stepImgs = box._stepImgs.slice(0, n);
+  const wrap = box.querySelector('.e-step-imgs'); if(!wrap) return;
+  if(!n){ wrap.innerHTML = '<div class="hint" style="margin:0">先写做法，每行一步，这里会显示对应步骤图</div>'; return; }
+  wrap.innerHTML = st.map((s, i)=>{
+    const img = box._stepImgs[i] || '';
+    return `<div class="e-step-row" data-i="${i}">
+      <span class="e-step-no">第 ${i+1} 步</span>
+      <span class="e-step-thumb">${img?`<img src="${esc(img)}" alt="">`:'<span class="e-noimg">无图</span>'}</span>
+      <button type="button" class="btn ghost e-step-pick" data-i="${i}">${img?'换图':'加图'}</button>
+      ${img?`<button type="button" class="btn ghost e-step-del" data-i="${i}">移除</button>`:''}
+      <input type="file" class="e-step-file" data-i="${i}" accept="image/*" style="display:none">
+    </div>`;
+  }).join('');
+}
+function editFormHtml(r, opts){
+  const d0 = r.detail || {};
+  const servings = opts && opts.servings ? opts.servings : 1;
+  const isUpdate = opts && opts.mode === 'update';
+  return `<div style="font-weight:700;font-size:14px">✎ ${isUpdate ? '编辑已提交的食谱' : '编辑后加入家宴'} <span class="hint" style="margin:0;font-weight:400">${isUpdate ? '保存后直接更新这道菜，没改的地方原样保留' : '改完保存为自家版本，原下厨房菜谱不变；没改的地方原样保留'}</span></div>
+    <label>菜名</label><input class="e-name" maxlength="40" value="${esc(r.name)}">
+    <div class="row2"><div><label>份数</label><input class="e-serv" type="number" min="0.5" step="0.5" value="${esc(servings)}"></div></div>
+    <label>封面图</label>
+    <div class="e-cover-box">${editCoverHtml(r.image)}</div>
+    <div class="e-img-actions">
+      <button type="button" class="btn ghost e-cover-pick">更换封面</button>
+      <button type="button" class="btn ghost e-cover-del">移除封面</button>
+      <input type="file" class="e-cover-file" accept="image/*" style="display:none">
+      <span class="hint e-img-state" style="margin:0"></span>
+    </div>
+    <label>简介 / 描述</label>
+    <textarea class="e-desc" maxlength="200" placeholder="这道菜的来历、口味特点…">${esc(r.description||'')}</textarea>
+    <label>小贴士</label>
+    <textarea class="e-tips" maxlength="2000" placeholder="火候、替代食材、注意事项…">${esc(d0.tips||'')}</textarea>
+    <label>食材（每行一条，带数量如 500克五花肉 才能参与汇总）</label>
+    <textarea class="e-ings">${esc((r.ingredients||[]).join('\n'))}</textarea>
+    <label>做法（每行一步）</label>
+    <textarea class="e-steps">${esc((r.steps||[]).join('\n'))}</textarea>
+    <label>步骤图 <span style="font-weight:400">可选，每步对应一张，可加图 / 换图 / 移除</span></label>
+    <div class="e-step-imgs"></div>
+    <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">
+      <button type="button" class="btn e-cancel">取消</button>
+      <button type="button" class="btn primary e-save">${isUpdate ? '保存修改' : '保存并加入家宴'}</button>
+    </div>`;
+}
+function wireEditBox(box){
+  if(box._bound) return;
+  box._bound = true;
+  box.addEventListener('click', e=>{
+    if(e.target.closest('.e-cover-pick')){
+      const f = box.querySelector('.e-cover-file'); if(f) f.click(); return;
+    }
+    if(e.target.closest('.e-cover-del')){
+      box._cover = ''; box._coverDirty = true;
+      const cb = box.querySelector('.e-cover-box'); if(cb) cb.innerHTML = editCoverHtml('');
+      const st = box.querySelector('.e-img-state'); if(st) st.textContent = '已移除封面';
+      return;
+    }
+    const pick = e.target.closest('.e-step-pick');
+    if(pick){
+      const f = box.querySelector(`.e-step-file[data-i="${pick.dataset.i}"]`); if(f) f.click(); return;
+    }
+    const del = e.target.closest('.e-step-del');
+    if(del){
+      const i = +del.dataset.i;
+      box._stepImgs[i] = ''; box._stepDirty = true;
+      renderEditStepImgs(box);
+    }
+  });
+  box.addEventListener('change', async e=>{
+    const tgt = e.target;
+    if(tgt.classList.contains('e-cover-file')){
+      const file = tgt.files && tgt.files[0]; tgt.value = '';
+      if(!file) return;
+      const st = box.querySelector('.e-img-state'); if(st) st.textContent = '上传中…';
+      try{
+        const url = await uploadImageFile(file);
+        box._cover = url; box._coverDirty = true;
+        const cb = box.querySelector('.e-cover-box'); if(cb) cb.innerHTML = editCoverHtml(url);
+        if(st) st.textContent = '封面已更新';
+        toast('封面已更新');
+      }catch(err){ if(st) st.textContent = ''; toast(err.message); }
+      return;
+    }
+    if(tgt.classList.contains('e-step-file')){
+      const file = tgt.files && tgt.files[0]; const i = +tgt.dataset.i; tgt.value = '';
+      if(!file) return;
+      const row = tgt.closest('.e-step-row');
+      const pickBtn = row && row.querySelector('.e-step-pick');
+      if(pickBtn){ pickBtn.disabled = true; pickBtn.textContent = '上传中…'; }
+      try{
+        const url = await uploadImageFile(file);
+        box._stepImgs[i] = url; box._stepDirty = true;
+        renderEditStepImgs(box);
+        toast('第 ' + (i + 1) + ' 步图片已更新');
+      }catch(err){
+        if(pickBtn){ pickBtn.disabled = false; pickBtn.textContent = box._stepImgs[i] ? '换图' : '加图'; }
+        toast(err.message);
+      }
+    }
+  });
+  box.addEventListener('input', e=>{
+    if(e.target.classList.contains('e-steps')) renderEditStepImgs(box);
+  });
+}
+function initEditBox(box, r, opts){
+  const d0 = r.detail || {};
+  const origStepImgs = Array.isArray(d0.step_images) ? d0.step_images : [];
+  box.dataset.mode = (opts && opts.mode) || 'adapt';
+  box.dataset.rid = (opts && opts.recipeId != null) ? String(opts.recipeId) : '';
+  box.dataset.dishId = (opts && opts.dishId != null) ? String(opts.dishId) : '';
+  box._origDesc = r.description || '';
+  box._origTips = d0.tips || '';
+  box._cover = r.image || '';
+  box._coverDirty = false;
+  box._stepImgs = (r.steps || []).map((_, i)=>origStepImgs[i] || '');
+  box._stepDirty = false;
+  box.innerHTML = editFormHtml(r, opts || {});
+  renderEditStepImgs(box);
+  wireEditBox(box);
+  box.dataset.loaded = '1';
+}
+async function saveRecipeEdit(box, btn){
+  if(btn && btn.dataset.saving === '1') return;
+  const mode = box.dataset.mode || 'adapt';
+  const rid = +box.dataset.rid;
+  const name = box.querySelector('.e-name').value.trim();
+  const ings = box.querySelector('.e-ings').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const steps = box.querySelector('.e-steps').value.split('\n').map(s=>s.trim()).filter(Boolean);
+  const servings = parseFloat(box.querySelector('.e-serv').value) || 1;
+  if(!name){ toast('菜名不能为空'); return; }
+  if(!ings.length){ toast('至少保留一条食材'); return; }
+  if(btn) btn.dataset.saving = '1';
+  if(btn) btn.disabled = true;
+  try{
+    const payload = {
+      event_id: curEventId, name, author: nick(), added_by: nick(), servings,
+      ingredients: ings, steps
+    };
+    if(mode === 'adapt') payload.from_recipe_id = rid;
+    const descVal = box.querySelector('.e-desc').value.trim();
+    if(descVal !== box._origDesc) payload.description = descVal;
+    const tipsVal = box.querySelector('.e-tips').value;
+    if(tipsVal !== box._origTips) payload.tips = tipsVal;
+    if(box._coverDirty) payload.image = box._cover;
+    if(box._stepDirty) payload.step_images = steps.map((_, i)=>box._stepImgs[i] || '');
+    const path = mode === 'adapt' ? '/api/recipes' : ('/api/recipes/' + rid);
+    const d = await api(path, {method:'POST', body: JSON.stringify(payload)});
+    state.dishes = d.dishes; renderMenu(); renderCorpusHint();
+    if(activeTab === 'agg') loadAgg();
+    box.style.display = 'none';
+    toast(mode === 'adapt' ? ('已保存为自家版本并加入家宴：' + name) : ('已保存修改：' + name));
+  }catch(err){
+    if(btn){ btn.disabled = false; delete btn.dataset.saving; }
+    toast(err.message);
+  }
 }
 
 async function loadState(eventId){
@@ -751,18 +956,7 @@ $('#results').addEventListener('click', async e=>{
       box.innerHTML = '<div class="hint">加载菜谱…</div>';
       try{
         const r = await api('/api/recipes/'+id);
-        box.innerHTML = `<div style="font-weight:700;font-size:14px">✎ 编辑后加入家宴 <span class="hint" style="margin:0;font-weight:400">改完保存为自家版本，原下厨房菜谱不变</span></div>
-          <label>菜名</label><input class="e-name" maxlength="40" value="${esc(r.name)}">
-          <div class="row2"><div><label>份数</label><input class="e-serv" type="number" min="0.5" step="0.5" value="1"></div></div>
-          <label>食材（每行一条，带数量如 500克五花肉 才能参与汇总）</label>
-          <textarea class="e-ings">${esc(r.ingredients.join('\n'))}</textarea>
-          <label>做法（每行一步）</label>
-          <textarea class="e-steps">${esc(r.steps.join('\n'))}</textarea>
-          <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end">
-            <button class="btn e-cancel">取消</button>
-            <button class="btn primary e-save" data-id="${id}">保存并加入家宴</button>
-          </div>`;
-        box.dataset.loaded = '1';
+        initEditBox(box, r, {mode:'adapt', recipeId:id, servings:1});
       }catch(err){ box.innerHTML = `<div class="hint">${esc(err.message)}</div>`; }
     }
   }
@@ -770,24 +964,7 @@ $('#results').addEventListener('click', async e=>{
     const box = t.closest('.edit-box'); if(box) box.style.display='none';
   }
   if(t.classList.contains('e-save')){
-    const id = +t.dataset.id;
-    const box = $('#edit-'+id);
-    const name = box.querySelector('.e-name').value.trim();
-    const ings = box.querySelector('.e-ings').value.split('\n').map(s=>s.trim()).filter(Boolean);
-    const steps = box.querySelector('.e-steps').value.split('\n').map(s=>s.trim()).filter(Boolean);
-    const servings = parseFloat(box.querySelector('.e-serv').value) || 1;
-    if(!name){ toast('菜名不能为空'); return; }
-    if(!ings.length){ toast('至少保留一条食材'); return; }
-    t.disabled = true;
-    try{
-      const d = await api('/api/recipes', {method:'POST', body: JSON.stringify({
-        event_id: curEventId, name, author: nick(), added_by: nick(), servings,
-        ingredients: ings, steps, from_recipe_id: id
-      })});
-      state.dishes = d.dishes; renderMenu(); renderCorpusHint();
-      box.style.display = 'none';
-      toast('已保存为自家版本并加入家宴：' + name);
-    }catch(err){ t.disabled = false; toast(err.message); }
+    const box = t.closest('.edit-box'); if(box) await saveRecipeEdit(box, t);
   }
 });
 
@@ -827,13 +1004,42 @@ function renderMenu(){
           <b>${(+d.servings).toFixed(1).replace(/\.0$/,'')} 份</b>
           <button class="splus" data-did="${d.dish_id}" title="加 1 份">＋</button>
         </div>
+        ${d.can_edit ? `<button class="btn ghost dish-edit" data-did="${d.dish_id}" data-rid="${d.recipe_id}" title="编辑这道已提交的食谱">✎ 编辑</button>` : ''}
         <button class="del" data-did="${d.dish_id}" title="移除">✕</button>
       </div>
       <div class="dish-detail" id="mdetail-${d.dish_id}" style="display:none"></div>
+      <div class="edit-box" id="medit-${d.dish_id}" style="display:none"></div>
     </div>`).join('') + `</div>`;
 }
 $('#menu').addEventListener('click', async e=>{
   const t = e.target;
+  const cancelBtn = t.closest('.e-cancel');
+  if(cancelBtn){
+    const box = cancelBtn.closest('.edit-box'); if(box) box.style.display = 'none';
+    return;
+  }
+  const saveBtn = t.closest('.e-save');
+  if(saveBtn){
+    const box = saveBtn.closest('.edit-box'); if(box) await saveRecipeEdit(box, saveBtn);
+    return;
+  }
+  const editBtn = t.closest('.dish-edit');
+  if(editBtn){
+    const did = +editBtn.dataset.did, rid = +editBtn.dataset.rid;
+    const box = $('#medit-'+did);
+    if(!box) return;
+    if(box.style.display !== 'none'){ box.style.display = 'none'; return; }
+    box.style.display = 'block';
+    if(!box.dataset.loaded){
+      box.innerHTML = '<div class="hint">加载菜谱…</div>';
+      try{
+        const r = await api('/api/recipes/'+rid);
+        const d = state.dishes.find(x=>x.dish_id===did);
+        initEditBox(box, r, {mode:'update', recipeId:rid, dishId:did, servings:d ? d.servings : 1});
+      }catch(err){ box.innerHTML = `<div class="hint">${esc(err.message)}</div>`; }
+    }
+    return;
+  }
   const dname = t.closest('.dname');
   if(dname){
     const wrap = dname.closest('.dish-wrap');
