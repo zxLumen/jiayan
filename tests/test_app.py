@@ -796,6 +796,36 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(len(d3["results"]), 1)
         self.assertEqual(d3["page_size"], 1)
 
+    def test_10_concurrent_writes_20_threads_no_locked(self):
+        import concurrent.futures
+        n = 24
+        barrier = threading.Barrier(n)
+
+        def worker(i):
+            barrier.wait()
+            st, data, _uid = self.raw_call(
+                "POST", "/api/events",
+                {"name": f"并发宴{i}", "date": "2026-12-31", "nickname": f"并发{i}"},
+                uid=None)
+            return st, data
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
+            results = list(pool.map(worker, range(n)))
+
+        locked = [r for r in results
+                  if "locked" in json.dumps(r[1], ensure_ascii=False).lower()]
+        self.assertEqual(locked, [])
+        self.assertEqual([st for st, _ in results], [200] * n)
+        conn = J.connect()
+        try:
+            cnt = conn.execute(
+                "SELECT COUNT(*) c FROM events WHERE name LIKE '并发宴%'").fetchone()["c"]
+            self.assertEqual(cnt, n)
+            bt = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            self.assertGreaterEqual(bt, 30000)
+        finally:
+            conn.close()
+
 
 import urllib.parse  # noqa: E402
 

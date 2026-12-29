@@ -467,13 +467,46 @@ def aggregate_dishes(dishes: list[dict]) -> dict:
 # ---------------------------------------------------------------------------
 # 数据库
 # ---------------------------------------------------------------------------
+SQLITE_TIMEOUT_S = 30
+SQLITE_BUSY_TIMEOUT_MS = 30000
+SQLITE_BUSY_MAX_RETRIES = 3
+SQLITE_BUSY_RETRY_DELAY_S = 0.05
+
+
+def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+class _RetryConnection(sqlite3.Connection):
+    """SQLITE_BUSY/LOCKED 有限重试（最多 3 次）连接；每次执行仍保持自动提交语义。"""
+
+    def _run_with_retry(self, fn, *args):
+        for attempt in range(SQLITE_BUSY_MAX_RETRIES + 1):
+            try:
+                return fn(*args)
+            except sqlite3.OperationalError as exc:
+                if attempt >= SQLITE_BUSY_MAX_RETRIES or not _is_busy_error(exc):
+                    raise
+                time.sleep(SQLITE_BUSY_RETRY_DELAY_S * (attempt + 1))
+
+    def execute(self, sql, parameters=(), /):
+        return self._run_with_retry(super().execute, sql, parameters)
+
+    def executemany(self, sql, seq_of_parameters, /):
+        return self._run_with_retry(super().executemany, sql, seq_of_parameters)
+
+    def executescript(self, sql_script, /):
+        return self._run_with_retry(super().executescript, sql_script)
+
+
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn = sqlite3.connect(DB_PATH, timeout=SQLITE_TIMEOUT_S, factory=_RetryConnection)
     conn.row_factory = sqlite3.Row
     # 自动提交：单条写立即落盘，异常时绝不会留下长期未提交事务把整个库锁死
     conn.isolation_level = None
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=15000")
+    # busy_timeout 必须是第一条 PRAGMA；WAL 只在启动 init_db 时切换一次，避免每连接抢写锁
+    conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -983,6 +1016,9 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
 
 def init_db():
     conn = connect()
+    # WAL 只在服务启动初始化时设置一次；已是 WAL 时只读查询，避免启动瞬间和写入抢独占锁
+    if str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+        conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
     _migrate(conn)
     fresh_available = bool(
