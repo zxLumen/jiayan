@@ -570,6 +570,7 @@ CREATE TABLE IF NOT EXISTS event_dishes (
   servings REAL NOT NULL DEFAULT 1,
   added_by TEXT DEFAULT '',
   created_at TEXT NOT NULL,
+  sort_order INTEGER,
   UNIQUE(event_id, recipe_id)
 );
 CREATE TABLE IF NOT EXISTS shopping_checks (
@@ -690,6 +691,12 @@ def _migrate(conn: sqlite3.Connection):
                  " ON recipes(source, heat DESC, id)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_owner_uid ON recipes(owner_uid)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_owner_event ON recipes(owner_event_id)")
+    edcols = {r[1] for r in conn.execute("PRAGMA table_info(event_dishes)")}
+    if "sort_order" not in edcols:
+        conn.execute("ALTER TABLE event_dishes ADD COLUMN sort_order INTEGER")
+    conn.execute("UPDATE event_dishes SET sort_order=id WHERE sort_order IS NULL")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_event_dishes_order"
+                 " ON event_dishes(event_id, sort_order, id)")
     dcols = {r[1] for r in conn.execute("PRAGMA table_info(search_docs)")}
     if dcols and "has_detail" not in dcols:
         conn.execute("ALTER TABLE search_docs ADD COLUMN has_detail INTEGER DEFAULT 0")
@@ -942,7 +949,8 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
     try:
         refs_rows = conn.execute(
             "SELECT d.event_id, d.recipe_id old_recipe_id, r.xcf_id, d.servings,"
-            " d.added_by, d.created_at FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
+            " d.added_by, d.created_at, d.sort_order FROM event_dishes d"
+            " JOIN recipes r ON r.id=d.recipe_id"
             " WHERE r.source='xcf'").fetchall()
         keep_old = {r["old_recipe_id"] for r in refs_rows
                     if (not r["xcf_id"]) or (r["xcf_id"] not in known_ids)}
@@ -1040,10 +1048,11 @@ def import_fresh_catalog(conn: sqlite3.Connection, appsearch_path=None, catalog_
         for r in refs:
             nid = id_map[r["xcf_id"]]
             conn.execute(
-                "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
-                " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+                "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at,"
+                " sort_order) VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
                 " servings=excluded.servings, added_by=excluded.added_by",
-                (r["event_id"], nid, r["servings"], r["added_by"], r["created_at"]))
+                (r["event_id"], nid, r["servings"], r["added_by"], r["created_at"],
+                 r["sort_order"]))
         for local_id, old_xcf in adapted:
             conn.execute("UPDATE recipes SET adapted_from=? WHERE id=?",
                          (id_map.get(old_xcf), local_id))
@@ -1954,10 +1963,13 @@ def account_public(acc) -> dict:
 
 def list_dishes(conn, event_id: int, viewer_uid: str | None = None) -> list[dict]:
     rows = conn.execute(
-        "SELECT d.id dish_id, d.servings, d.added_by, d.created_at, r.id recipe_id, r.source,"
+        "SELECT d.id dish_id, d.servings, d.added_by, d.created_at, d.sort_order,"
+        " r.id recipe_id, r.source,"
         " r.name, r.dish, r.author, r.ingredients, r.steps, r.owner_uid"
         " FROM event_dishes d JOIN recipes r ON r.id=d.recipe_id"
-        " WHERE d.event_id=? ORDER BY d.id ASC", (event_id,)).fetchall()
+        " WHERE d.event_id=?"
+        " ORDER BY CASE WHEN d.sort_order IS NULL THEN d.id ELSE d.sort_order END ASC,"
+        " d.id ASC", (event_id,)).fetchall()
     out = []
     for r in rows:
         if viewer_uid and r["source"] == "xcf":
@@ -1971,6 +1983,7 @@ def list_dishes(conn, event_id: int, viewer_uid: str | None = None) -> list[dict
                     "source": r["source"], "name": r["name"], "dish": r["dish"],
                     "author": r["author"], "servings": r["servings"],
                     "added_by": r["added_by"], "created_at": r["created_at"],
+                    "sort_order": r["sort_order"],
                     "can_edit": bool(edit_mode), "edit_mode": edit_mode,
                     "ingredients": json.loads(r["ingredients"]),
                     "steps": json.loads(r["steps"])})
@@ -2776,10 +2789,13 @@ class Handler(BaseHTTPRequestHandler):
                          replace_dish["added_by"] or mem["nickname"], replace_dish["id"]))
                 else:
                     conn.execute(
-                        "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
-                        " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+                        "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,"
+                        " created_at, sort_order)"
+                        " VALUES(?,?,?,?,?,"
+                        " (SELECT COALESCE(MAX(sort_order),0)+1 FROM event_dishes WHERE event_id=?))"
+                        " ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
                         " servings=excluded.servings, added_by=excluded.added_by",
-                        (eid, rid, servings, mem["nickname"], _now()))
+                        (eid, rid, servings, mem["nickname"], _now(), eid))
                 self._audit(conn, uid, "recipe_submit", eid,
                             f"投稿「{name}」{len(ings)} 样食材"
                             + (f"（改编自 #{orig['id']}）" if orig else "")
@@ -2884,12 +2900,52 @@ class Handler(BaseHTTPRequestHandler):
                     conn.close()
                     return self._err(404, "食谱不存在")
                 conn.execute(
-                    "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,created_at)"
-                    " VALUES(?,?,?,?,?) ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
+                    "INSERT INTO event_dishes(event_id,recipe_id,servings,added_by,"
+                    " created_at, sort_order)"
+                    " VALUES(?,?,?,?,?,"
+                    " (SELECT COALESCE(MAX(sort_order),0)+1 FROM event_dishes WHERE event_id=?))"
+                    " ON CONFLICT(event_id,recipe_id) DO UPDATE SET"
                     " servings=excluded.servings, added_by=excluded.added_by",
-                    (eid, rid, servings, mem["nickname"], _now()))
+                    (eid, rid, servings, mem["nickname"], _now(), eid))
                 self._audit(conn, uid, "dish_add", eid,
                             f"加入「{rec['name']}」×{servings:g} 份", mem["nickname"])
+                conn.commit()
+                payload = event_payload(conn, eid, uid)
+                conn.close()
+                return self._json(200, payload)
+
+            m = re.match(r"^/api/events/(\d+)/dishes/reorder$", path)
+            if method == "POST" and m:
+                eid = int(m.group(1))
+                data = self._body_json()
+                conn = connect()
+                mem, uid = self._require_member(conn, eid)
+                if not mem:
+                    conn.close()
+                    return self._err(403, "没有权限访问这个家宴")
+                raw_ids = data.get("dish_ids")
+                if not isinstance(raw_ids, list) or not raw_ids:
+                    conn.close()
+                    return self._err(400, "dish_ids 不能为空")
+                try:
+                    ids = [int(x) for x in raw_ids]
+                except Exception:
+                    conn.close()
+                    return self._err(400, "dish_ids 不合法")
+                if len(set(ids)) != len(ids):
+                    conn.close()
+                    return self._err(400, "dish_ids 有重复")
+                cur_ids = {r["id"] for r in conn.execute(
+                    "SELECT id FROM event_dishes WHERE event_id=?", (eid,)).fetchall()}
+                if set(ids) != cur_ids:
+                    conn.close()
+                    return self._err(400, "菜单已变化，请刷新后重试")
+                for i, did in enumerate(ids):
+                    conn.execute(
+                        "UPDATE event_dishes SET sort_order=? WHERE id=? AND event_id=?",
+                        (i + 1, did, eid))
+                self._audit(conn, uid, "dish_reorder", eid,
+                            f"拖动调整菜单顺序（{len(ids)} 道菜）", mem["nickname"])
                 conn.commit()
                 payload = event_payload(conn, eid, uid)
                 conn.close()

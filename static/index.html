@@ -113,6 +113,10 @@ textarea{width:100%;border:1px solid var(--line);border-radius:10px;padding:9px 
 .edit-box input,.edit-box textarea{width:100%;border:1px solid var(--line);border-radius:8px;padding:7px 9px;font-size:14px;background:#fff}
 .edit-box textarea{min-height:70px;resize:vertical}
 .dish-edit{padding:4px 8px;font-size:12px}
+.drag-handle{display:inline-flex;align-items:center;justify-content:center;width:22px;height:30px;border-radius:6px;color:var(--muted);font-size:17px;line-height:1;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;flex:none}
+.drag-handle:active{cursor:grabbing;background:#f2ece2;color:var(--accent)}
+.dish-order{font-size:12px;color:var(--muted);font-weight:700;min-width:16px;text-align:center;flex:none}
+.dish-wrap.dragging{pointer-events:none;opacity:.72;background:#fffaf3;border-radius:8px;box-shadow:0 2px 10px rgba(0,0,0,.1)}
 .edit-box .e-desc,.edit-box .e-tips{min-height:52px}
 .e-cover-box{width:100%;max-width:280px;aspect-ratio:16/10;border:1px dashed var(--line);border-radius:9px;background:#f6f2ec;display:flex;align-items:center;justify-content:center;overflow:hidden;margin-bottom:6px}
 .e-cover-box img{width:100%;height:100%;object-fit:cover;display:block}
@@ -1028,12 +1032,14 @@ $('#results').addEventListener('click', async e=>{
 
 /* ---------- 家宴菜单 ---------- */
 function renderMenu(){
-  $('#menuCount').textContent = state.dishes.length ? `· ${state.dishes.length} 道 · 点菜名看详细做法` : '';
+  $('#menuCount').textContent = state.dishes.length ? `· ${state.dishes.length} 道 · 按住 ⠿ 拖动调整做菜顺序 · 点菜名看做法` : '';
   const box = $('#menu');
   if(!state.dishes.length){ box.innerHTML = '<div class="empty">家宴还没有菜。去「找菜谱」挑菜加入家宴；点家宴菜单里的「✎ 编辑」可以改成自家版本（只保存在当前家宴）。</div>'; return; }
-  box.innerHTML = `<div class="formcard">` + state.dishes.map(d=>`
+  box.innerHTML = `<div class="formcard">` + state.dishes.map((d, idx)=>`
     <div class="dish-wrap" data-did="${d.dish_id}">
       <div class="dish" data-did="${d.dish_id}">
+        <span class="drag-handle" title="按住拖动调整做菜顺序">⠿</span>
+        <span class="dish-order">${idx+1}</span>
         <div class="dname" data-did="${d.dish_id}" data-rid="${d.recipe_id}" title="点开看详细做法">
           <span class="dname-t">${esc(d.name)}</span><span class="caret">▸</span>
           <small>${esc(d.added_by||d.author||'家人')} 加入 · ${esc(d.source==='xcf'?'下厨房':'家宴版本')}${d.author&&d.author!==d.added_by?' · 作者 '+esc(d.author):''}${d.ingredients.length?' · '+d.ingredients.length+' 样食材':''}</small>
@@ -1050,6 +1056,55 @@ function renderMenu(){
       <div class="edit-box" id="medit-${d.dish_id}" style="display:none"></div>
     </div>`).join('') + `</div>`;
 }
+$('#menu').addEventListener('pointerdown', e=>{
+  const handle = e.target.closest ? e.target.closest('.drag-handle') : null;
+  if(!handle) return;
+  if(e.pointerType === 'mouse' && e.button !== 0) return;
+  const wrap = handle.closest('.dish-wrap'); if(!wrap) return;
+  const container = wrap.parentNode; if(!container) return;
+  e.preventDefault();
+  const startIds = Array.from(container.querySelectorAll('.dish-wrap')).map(x=>+x.dataset.did);
+  wrap.classList.add('dragging');
+  const pointerId = e.pointerId;
+  const onMove = ev=>{
+    if(ev.pointerId !== pointerId) return;
+    ev.preventDefault();
+    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+    const over = el && el.closest ? el.closest('.dish-wrap') : null;
+    if(!over || over === wrap || over.parentNode !== container) return;
+    const rect = over.getBoundingClientRect();
+    const before = ev.clientY < rect.top + rect.height / 2;
+    container.insertBefore(wrap, before ? over : over.nextSibling);
+  };
+  const finish = async ev=>{
+    if(ev && ev.pointerId !== pointerId) return;
+    document.removeEventListener('pointermove', onMove);
+    document.removeEventListener('pointerup', finish);
+    document.removeEventListener('pointercancel', finish);
+    wrap.classList.remove('dragging');
+    const newIds = Array.from(container.querySelectorAll('.dish-wrap')).map(x=>+x.dataset.did);
+    if(JSON.stringify(newIds) === JSON.stringify(startIds)) return;
+    const prevDishes = state.dishes.slice();
+    const byId = {};
+    prevDishes.forEach(d=>{ byId[d.dish_id] = d; });
+    state.dishes = newIds.map(id=>byId[id]).filter(Boolean);
+    renderMenu();
+    try{
+      const r = await api(`/api/events/${curEventId}/dishes/reorder`, {
+        method:'POST', body: JSON.stringify({dish_ids:newIds})
+      });
+      state.dishes = r.dishes; renderMenu(); renderCorpusHint();
+      if(activeTab === 'agg') loadAgg();
+      toast('上菜顺序已保存');
+    }catch(err){
+      state.dishes = prevDishes; renderMenu();
+      toast(err.message);
+    }
+  };
+  document.addEventListener('pointermove', onMove, {passive:false});
+  document.addEventListener('pointerup', finish);
+  document.addEventListener('pointercancel', finish);
+});
 $('#menu').addEventListener('click', async e=>{
   const t = e.target;
   const cancelBtn = t.closest('.e-cancel');

@@ -1216,6 +1216,53 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(det["detail"]["step_images"],
                          ["/img/xcf/900003/s1.webp", "/img/xcf/900003/s2.webp"])
 
+    def test_z4_menu_reorder_drag(self):
+        st, _, uid_a = self.raw_call("GET", "/api/state")
+        st, d, _ = self.raw_call("POST", "/api/events", {
+            "name": "排菜宴", "date": "2026-12-31", "nickname": "甲"}, uid=uid_a)
+        self.assertEqual(st, 200)
+        eid = d["event"]["id"]
+        token = d["event"]["invite_token"]
+        st, _, uid_b = self.raw_call("GET", "/api/state")
+        st, _, _ = self.raw_call("POST", "/api/join", {
+            "token": token, "nickname": "乙"}, uid=uid_b)
+        self.assertEqual(st, 200)
+        dish_ids = {}
+        for nm in ("菜一", "菜二", "菜三"):
+            rid = self._insert_recipe(nm, ["1个鸡蛋"], ["炒"], source="xcf")
+            st, d, _ = self.raw_call("POST", f"/api/events/{eid}/dishes", {
+                "recipe_id": rid, "servings": 1, "added_by": "甲"}, uid=uid_a)
+            self.assertEqual(st, 200)
+            dish_ids[nm] = next(x["dish_id"] for x in d["dishes"] if x["recipe_id"] == rid)
+        st, st_a, _ = self.raw_call("GET", f"/api/state?event_id={eid}", uid=uid_a)
+        self.assertEqual([x["name"] for x in st_a["dishes"]], ["菜一", "菜二", "菜三"])
+        new_order = ["菜三", "菜一", "菜二"]
+        st, d, _ = self.raw_call("POST", f"/api/events/{eid}/dishes/reorder", {
+            "dish_ids": [dish_ids[nm] for nm in new_order]}, uid=uid_b)
+        self.assertEqual(st, 200, d)
+        self.assertEqual([x["name"] for x in d["dishes"]], new_order)
+        self.assertEqual([x["sort_order"] for x in d["dishes"]], [1, 2, 3])
+        # 顺序已落库
+        st, st_a, _ = self.raw_call("GET", f"/api/state?event_id={eid}", uid=uid_a)
+        self.assertEqual([x["name"] for x in st_a["dishes"]], new_order)
+        # 非成员 / 缺菜 / 重复 dish_id 都拒绝
+        st, _, uid_c = self.raw_call("GET", "/api/state")
+        st, err, _ = self.raw_call("POST", f"/api/events/{eid}/dishes/reorder", {
+            "dish_ids": [dish_ids[nm] for nm in new_order]}, uid=uid_c)
+        self.assertEqual(st, 403)
+        st, err, _ = self.raw_call("POST", f"/api/events/{eid}/dishes/reorder", {
+            "dish_ids": [dish_ids["菜一"]]}, uid=uid_a)
+        self.assertEqual(st, 400)
+        st, err, _ = self.raw_call("POST", f"/api/events/{eid}/dishes/reorder", {
+            "dish_ids": [dish_ids["菜一"], dish_ids["菜一"], dish_ids["菜二"]]}, uid=uid_a)
+        self.assertEqual(st, 400)
+        # 调整顺序后新加的菜追加到最后
+        rid4 = self._insert_recipe("菜四", ["1个鸡蛋"], ["炒"], source="xcf")
+        st, d, _ = self.raw_call("POST", f"/api/events/{eid}/dishes", {
+            "recipe_id": rid4, "servings": 1, "added_by": "甲"}, uid=uid_a)
+        self.assertEqual(st, 200)
+        self.assertEqual([x["name"] for x in d["dishes"]], new_order + ["菜四"])
+
     def test_z_edit_cover_tips_desc_step_images_and_upload(self):
         import base64
         png = base64.b64decode(
