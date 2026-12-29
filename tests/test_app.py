@@ -442,11 +442,35 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(det2["source"], "local")
         self.assertEqual(det2["image"], "/img/xcf/900001/cover.webp")
         self.assertEqual(det2["adapted_from"], rid)
-        self.assertIn("改编自下厨房《图文红烧肉》", det2["description"])
+        # 未编辑字段原封不动：描述/作者/小贴士/步骤图/评分/原帖/头像/分类
+        self.assertEqual(det2["description"], "带图的红烧肉做法")
+        self.assertEqual(det2["author"], "测试作者")
+        self.assertEqual(det2["detail"]["tips"], "小火慢炖更入味")
+        self.assertEqual(det2["detail"]["step_images"][0], "/img/xcf/900001/step1.webp")
+        self.assertEqual(det2["detail"]["rating"], "8.9")
+        self.assertEqual(det2["detail"]["url"], "https://www.xiachufang.com/recipe/900001/")
+        self.assertEqual(det2["detail"]["author_avatar"], "/img/xcf/900001/author.webp")
+        self.assertEqual(det2["detail"]["categories"], ["家常菜"])
+        self.assertEqual(det2["detail"]["source_name"], "图文红烧肉")
+        # 改过的食材按新内容展示
+        ings2 = {x["name"]: x["amount"] for x in det2["detail"]["ingredients_detail"]}
+        self.assertEqual(ings2, {"五花肉": "300g", "鸡蛋": "3个", "冰糖": "适量"})
+        # 只改菜名、不动食材和步骤：原 ingredients_detail / step_images 原样保留
+        st, d2 = self.call("POST", "/api/recipes", {
+            "event_id": eid, "name": "改个名红烧肉", "author": "小王", "servings": 1,
+            "ingredients": ["500克五花肉", "2个鸡蛋"],
+            "steps": ["肉切块焯水", "小火炖 60 分钟"],
+            "from_recipe_id": rid})
+        self.assertEqual(st, 200)
+        st, det3 = self.call("GET", f"/api/recipes/{d2['recipe_id']}")
+        self.assertEqual(det3["detail"]["ingredients_detail"],
+                         [{"name": "五花肉", "amount": "500克"}, {"name": "鸡蛋", "amount": "2个"}])
+        self.assertEqual(det3["detail"]["step_images"], ["/img/xcf/900001/step1.webp", ""])
+        self.assertEqual(det3["detail"]["tips"], "小火慢炖更入味")
         st, agg = self.call("GET", f"/api/events/{eid}/ingredients")
         items = {it["key"]: it for it in agg["items"]}
-        self.assertEqual(items["五花肉"]["qty_text"], "300 g")
-        self.assertEqual(items["鸡蛋"]["qty_text"], "3 个")
+        self.assertEqual(items["五花肉"]["qty_text"], "800 g")
+        self.assertEqual(items["鸡蛋"]["qty_text"], "5 个")
 
         # 5) 图片静态服务 + 路径穿越拦截
         imgdir = tempfile.mkdtemp(prefix="jiayan-img-")

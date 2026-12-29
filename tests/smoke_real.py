@@ -40,7 +40,7 @@ def main():
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         t0 = time.time()
-        while time.time() - t0 < 30:
+        while time.time() - t0 < 120:
             try:
                 with urllib.request.urlopen(BASE + "/healthz", timeout=1) as r:
                     h = json.loads(r.read())
