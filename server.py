@@ -1948,6 +1948,20 @@ class Handler(BaseHTTPRequestHandler):
         return row
 
     def _send(self, status: int, body: bytes, ctype: str, extra: dict | None = None):
+        # 任何 POST/DELETE 响应前都要把请求体读干净，否则 HTTP/1.1 keep-alive
+        # 复用连接时下一请求开头会带上残留的 "{}"，被解析成 "{}GET" → 501。
+        if (getattr(self, "_body_raw", None) is None and
+                self.command in ("POST", "PUT", "PATCH", "DELETE")):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                n = 0
+            if 0 < n <= MAX_BODY:
+                try:
+                    self.rfile.read(n)
+                except Exception:
+                    pass
+            self._body_raw = b""
         hdrs = {
             "Content-Type": ctype,
             "Content-Length": str(len(body)),
@@ -1999,15 +2013,23 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, {"error": msg})
 
     def _body_json(self):
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except Exception:
-            n = 0
-        if n <= 0:
+        if getattr(self, "_body_raw", None) is not None:
+            raw = self._body_raw
+            self._body_raw = raw
+        else:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                n = 0
+            if n <= 0:
+                self._body_raw = b""
+                return {}
+            if n > MAX_BODY:
+                raise ValueError("请求体过大")
+            raw = self.rfile.read(n)
+            self._body_raw = raw
+        if not raw:
             return {}
-        if n > MAX_BODY:
-            raise ValueError("请求体过大")
-        raw = self.rfile.read(n)
         try:
             data = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -2052,6 +2074,7 @@ class Handler(BaseHTTPRequestHandler):
             self._uid_val = None
             self._cookie_uid = None
             self._cookie_admin = None
+            self._body_raw = None
             ensure_db()
             u = urlparse(self.path)
             path = unquote(u.path)
@@ -2219,6 +2242,7 @@ class Handler(BaseHTTPRequestHandler):
                                         "claimed_legacy": bool(legacy)})
 
             if method == "POST" and path == "/api/auth/logout":
+                self._body_json()  # 必须读掉请求体，否则 keep-alive 下一请求会变成 "{}GET" → 501
                 uid = self._uid(False)
                 if uid:
                     conn = connect()
@@ -2398,6 +2422,7 @@ class Handler(BaseHTTPRequestHandler):
 
             m = re.match(r"^/api/events/(\d+)/invite/rotate$", path)
             if method == "POST" and m:
+                self._body_json()
                 eid = int(m.group(1))
                 conn = connect()
                 mem, uid = self._require_member(conn, eid)
@@ -2581,6 +2606,7 @@ class Handler(BaseHTTPRequestHandler):
 
             m = re.match(r"^/api/events/(\d+)/shopping/reset$", path)
             if method == "POST" and m:
+                self._body_json()
                 eid = int(m.group(1))
                 conn = connect()
                 mem, uid = self._require_member(conn, eid)
@@ -2621,6 +2647,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": True, "username": username})
 
             if method == "POST" and path == "/api/admin/logout":
+                self._body_json()
                 conn = connect()
                 tok = self._admin_token()
                 if tok:

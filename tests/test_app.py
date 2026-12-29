@@ -917,6 +917,43 @@ class ApiTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_12_logout_keepalive_body_consumed(self):
+        # 回归：POST /api/auth/logout 带 body {} 后，同一 keep-alive 连接必须还能正常 GET
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            body = json.dumps({})
+            c.request("POST", "/api/auth/logout", body=body,
+                      headers={"Content-Type": "application/json",
+                               "Content-Length": str(len(body))})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual(r.status, 200)
+            self.assertIn("jy_uid=;", r.getheader("Set-Cookie") or "")
+            c.request("GET", "/healthz")
+            r2 = c.getresponse()
+            data2 = r2.read()
+            self.assertEqual(r2.status, 200, data2[:120])
+            self.assertTrue(json.loads(data2)["ok"])
+        finally:
+            c.close()
+        # POST /api/admin/logout 同理（浏览器管理后台退出）
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            body = json.dumps({})
+            c.request("POST", "/api/admin/logout", body=body,
+                      headers={"Content-Type": "application/json",
+                               "Content-Length": str(len(body))})
+            r = c.getresponse()
+            r.read()
+            self.assertEqual(r.status, 200)
+            c.request("GET", "/healthz")
+            r2 = c.getresponse()
+            self.assertEqual(r2.status, 200)
+            r2.read()
+        finally:
+            c.close()
+
 
 import urllib.parse  # noqa: E402
 
