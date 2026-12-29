@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -594,6 +596,17 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS accounts (
+  uid TEXT PRIMARY KEY,
+  nickname TEXT NOT NULL,
+  nickname_key TEXT NOT NULL UNIQUE,
+  salt TEXT NOT NULL,
+  pwd_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_login_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_accounts_nickname_key ON accounts(nickname_key);
 """
 
 
@@ -1668,6 +1681,93 @@ def get_event_or_404(conn, event_id: int):
     return ev
 
 
+# ---------------------------------------------------------------------------
+# 账号（昵称 + 密码，简化版登录/注册）
+# ---------------------------------------------------------------------------
+PBKDF2_ITERATIONS = 120000
+PW_MIN_LEN = 4
+PW_MAX_LEN = 64
+
+
+def _nick_key(nickname: str) -> str:
+    return str(nickname or "").strip().casefold()
+
+
+def hash_password(password: str, salt: str | None = None) -> tuple[str, str]:
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                             bytes.fromhex(salt), PBKDF2_ITERATIONS)
+    return salt, dk.hex()
+
+
+def verify_password(password: str, salt: str, pwd_hash: str) -> bool:
+    _, got = hash_password(password, salt)
+    return hmac.compare_digest(got, pwd_hash)
+
+
+def get_account(conn, uid: str | None):
+    if not uid:
+        return None
+    return conn.execute("SELECT * FROM accounts WHERE uid=?", (uid,)).fetchone()
+
+
+def find_account_by_nick(conn, nickname: str):
+    key = _nick_key(nickname)
+    if not key:
+        return None
+    return conn.execute("SELECT * FROM accounts WHERE nickname_key=?", (key,)).fetchone()
+
+
+def find_legacy_uid(conn, nickname: str, prefer_uid: str | None = None):
+    """旧数据（访客/成员）里同昵称但还没设密码的账号 → 选一个最可能的本尊 uid。
+
+    评分：创建人 20 / 成员 5 / 投稿 3 / 访客记录 1；当前浏览器 uid 同昵称 +2
+    （但不会压过创建人，避免同昵称双 uid 时丢失 owner 权限）。
+    """
+    key = _nick_key(nickname)
+    if not key:
+        return None
+    cands: dict[str, dict] = {}
+    for r in conn.execute(
+            "SELECT uid, nickname FROM visitors WHERE trim(nickname)!=''").fetchall():
+        if _nick_key(r["nickname"]) == key:
+            c = cands.setdefault(r["uid"], {"uid": r["uid"], "nickname": r["nickname"],
+                                            "score": 0})
+            c["score"] += 1
+    for r in conn.execute(
+            "SELECT uid, nickname, role FROM event_members WHERE trim(nickname)!=''").fetchall():
+        if _nick_key(r["nickname"]) == key:
+            c = cands.setdefault(r["uid"], {"uid": r["uid"], "nickname": r["nickname"],
+                                            "score": 0})
+            c["score"] += 20 if r["role"] == "owner" else 5
+    for r in conn.execute(
+            "SELECT owner_uid, author FROM recipes WHERE owner_uid IS NOT NULL"
+            " AND owner_uid!='' AND trim(author)!=''").fetchall():
+        if _nick_key(r["author"]) == key:
+            c = cands.setdefault(r["owner_uid"], {"uid": r["owner_uid"],
+                                                  "nickname": r["author"], "score": 0})
+            c["score"] += 3
+    for r in conn.execute(
+            "SELECT owner_uid FROM events WHERE owner_uid IS NOT NULL AND owner_uid!=''").fetchall():
+        if r["owner_uid"] in cands:
+            cands[r["owner_uid"]]["score"] += 20
+    if prefer_uid and prefer_uid in cands:
+        cands[prefer_uid]["score"] += 2
+    if not cands:
+        return None
+    # 同分优先 prefer_uid，再按 uid 字典序稳定
+    best = max(cands.values(),
+               key=lambda c: (c["score"], 1 if c["uid"] == prefer_uid else 0, c["uid"]))
+    return best
+
+
+def account_public(acc) -> dict:
+    if not acc:
+        return {}
+    return {"uid": acc["uid"], "nickname": acc["nickname"],
+            "created_at": acc["created_at"], "last_login_at": acc["last_login_at"] or ""}
+
+
 def list_dishes(conn, event_id: int) -> list[dict]:
     rows = conn.execute(
         "SELECT d.id dish_id, d.servings, d.added_by, d.created_at, r.id recipe_id, r.source,"
@@ -1858,7 +1958,9 @@ class Handler(BaseHTTPRequestHandler):
         hdrs.update(extra or {})
         cookies = []
         ck = getattr(self, "_cookie_uid", None)
-        if ck:
+        if ck == "":
+            cookies.append("jy_uid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+        elif ck:
             cookies.append(f"jy_uid={ck}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax")
         ck2 = getattr(self, "_cookie_admin", None)
         if ck2 == "":
@@ -2001,6 +2103,15 @@ class Handler(BaseHTTPRequestHandler):
                                "me": {"uid": uid, "nickname": ""}}
                 else:
                     payload = event_payload(conn, eid, uid)
+                acc = get_account(conn, uid)
+                me = payload.setdefault("me", {})
+                me["logged_in"] = bool(acc)
+                if acc:
+                    me["account_nickname"] = acc["nickname"]
+                    if not me.get("nickname"):
+                        me["nickname"] = acc["nickname"]
+                payload["auth"] = {"logged_in": bool(acc),
+                                   "nickname": acc["nickname"] if acc else ""}
                 payload["version"] = VERSION
                 payload["corpus_count"] = conn.execute(
                     "SELECT COUNT(*) c FROM recipes WHERE source='xcf'").fetchone()["c"]
@@ -2008,6 +2119,117 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 conn.close()
                 return self._json(200, payload)
+
+            # ---- 简化版账号：昵称 + 密码 ----
+            if method == "GET" and path == "/api/auth/check":
+                nickname = self._clean_str((qs.get("nickname") or [""])[0], 16)
+                if not _nick_key(nickname):
+                    return self._json(200, {"nickname": "", "exists": False,
+                                            "can_login": False, "needs_setup": False})
+                conn = connect()
+                acc = find_account_by_nick(conn, nickname)
+                if acc:
+                    out = {"nickname": acc["nickname"], "exists": True,
+                           "can_login": True, "needs_setup": False}
+                else:
+                    legacy = find_legacy_uid(conn, nickname)
+                    out = {"nickname": nickname, "exists": bool(legacy),
+                           "can_login": False, "needs_setup": bool(legacy)}
+                conn.close()
+                return self._json(200, out)
+
+            if method == "POST" and path == "/api/auth/login":
+                data = self._body_json()
+                nickname = self._clean_str(data.get("nickname"), 16)
+                password = str(data.get("password") or "")
+                if not _nick_key(nickname):
+                    return self._err(400, "请输入昵称")
+                if not password:
+                    return self._err(400, "请输入密码")
+                conn = connect()
+                acc = find_account_by_nick(conn, nickname)
+                if not acc:
+                    conn.close()
+                    return self._json(404, {"error": "该昵称还没有注册，请设置密码完成注册",
+                                            "code": "not_found"})
+                if not verify_password(password, acc["salt"], acc["pwd_hash"]):
+                    conn.close()
+                    return self._json(401, {"error": "密码错误", "code": "bad_password"})
+                uid = acc["uid"]
+                now = _now()
+                conn.execute("UPDATE accounts SET last_login_at=?, updated_at=? WHERE uid=?",
+                             (now, now, uid))
+                self._uid_val = uid
+                self._cookie_uid = uid
+                self._touch_visitor(conn, uid, acc["nickname"])
+                self._audit(conn, uid, "account_login", detail="密码登录", nickname=acc["nickname"])
+                conn.commit()
+                conn.close()
+                return self._json(200, {"ok": True, "uid": uid, "nickname": acc["nickname"],
+                                        "logged_in": True, "created": False})
+
+            if method == "POST" and path == "/api/auth/register":
+                data = self._body_json()
+                nickname = self._clean_str(data.get("nickname"), 16)
+                password = str(data.get("password") or "")
+                confirm = data.get("confirm")
+                if not _nick_key(nickname):
+                    return self._err(400, "请输入昵称")
+                if len(password) < PW_MIN_LEN or len(password) > PW_MAX_LEN:
+                    return self._err(400, f"密码长度需为 {PW_MIN_LEN}–{PW_MAX_LEN} 位")
+                if confirm is not None and str(confirm) != password:
+                    return self._err(400, "两次输入的密码不一致")
+                conn = connect()
+                cur_uid = self._uid(False)
+                if find_account_by_nick(conn, nickname):
+                    conn.close()
+                    return self._json(409, {"error": "该昵称已注册，请直接登录",
+                                            "code": "exists"})
+                legacy = find_legacy_uid(conn, nickname, prefer_uid=cur_uid)
+                if legacy:
+                    uid = legacy["uid"]
+                    display = legacy["nickname"].strip()
+                else:
+                    display = nickname
+                    if cur_uid and not get_account(conn, cur_uid):
+                        uid = cur_uid
+                    else:
+                        uid = secrets.token_hex(16)
+                salt, pwd_hash = hash_password(password)
+                now = _now()
+                try:
+                    conn.execute(
+                        "INSERT INTO accounts(uid,nickname,nickname_key,salt,pwd_hash,"
+                        "created_at,updated_at,last_login_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (uid, display, _nick_key(display), salt, pwd_hash, now, now, now))
+                except sqlite3.IntegrityError:
+                    conn.close()
+                    return self._json(409, {"error": "该昵称刚刚被注册，请直接登录",
+                                            "code": "exists"})
+                self._uid_val = uid
+                self._cookie_uid = uid
+                self._touch_visitor(conn, uid, display)
+                self._audit(conn, uid, "account_register",
+                            detail=("旧账号首次设置密码并找回" if legacy else "注册新账号"),
+                            nickname=display)
+                conn.commit()
+                conn.close()
+                return self._json(200, {"ok": True, "uid": uid, "nickname": display,
+                                        "logged_in": True, "created": True,
+                                        "claimed_legacy": bool(legacy)})
+
+            if method == "POST" and path == "/api/auth/logout":
+                uid = self._uid(False)
+                if uid:
+                    conn = connect()
+                    acc = get_account(conn, uid)
+                    self._audit(conn, uid, "account_logout", detail="退出登录",
+                                nickname=acc["nickname"] if acc else "")
+                    conn.commit()
+                    conn.close()
+                self._uid_val = None
+                self._cookie_uid = ""
+                return self._json(200, {"ok": True, "logged_in": False})
 
             m = re.match(r"^/api/invite/([A-Za-z0-9_-]{4,64})$", path)
             if method == "GET" and m:

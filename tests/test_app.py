@@ -826,6 +826,97 @@ class ApiTest(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_11_auth_register_login_recover_on_new_device(self):
+        # 1) 旧访客（无密码）建家宴
+        st, ev, uid_old = self.raw_call(
+            "POST", "/api/events",
+            {"name": "找回测试宴", "date": "2026-12-31", "nickname": "认证测试"},
+            uid=None)
+        self.assertEqual(st, 200)
+        st, chk, _ = self.raw_call(
+            "GET", "/api/auth/check?nickname=" + urllib.parse.quote("认证测试"), uid=None)
+        self.assertEqual(st, 200)
+        self.assertTrue(chk["exists"])
+        self.assertFalse(chk["can_login"])
+        self.assertTrue(chk["needs_setup"])
+        # 2) 换设备（新 uid）走注册（首次设密码）→ 绑定回旧 uid，找回原家宴
+        st, some, _ = self.raw_call(
+            "GET", "/api/state", uid="d" * 32)
+        self.assertEqual(st, 200)
+        st, reg, uid_new = self.raw_call(
+            "POST", "/api/auth/register",
+            {"nickname": "认证测试", "password": "pass1234", "confirm": "pass1234"},
+            uid="d" * 32)
+        self.assertEqual(st, 200)
+        self.assertEqual(reg["uid"], uid_old)
+        self.assertEqual(uid_new, uid_old)
+        self.assertTrue(reg["claimed_legacy"])
+        st, state, _ = self.raw_call("GET", "/api/state", uid=uid_new)
+        self.assertEqual(st, 200)
+        self.assertTrue(state["me"]["logged_in"])
+        self.assertEqual(state["event"]["name"], "找回测试宴")
+        # 3) 又一台新设备：密码错误 401，正确密码登录成功并拿回同一 uid/家宴
+        st, login, _ = self.raw_call(
+            "POST", "/api/auth/login",
+            {"nickname": "认证测试", "password": "wrong"}, uid=None)
+        self.assertEqual(st, 401)
+        self.assertEqual(login["code"], "bad_password")
+        st, login, uid_login = self.raw_call(
+            "POST", "/api/auth/login",
+            {"nickname": "认证测试", "password": "pass1234"}, uid=None)
+        self.assertEqual(st, 200)
+        self.assertEqual(uid_login, uid_old)
+        st, state, _ = self.raw_call("GET", "/api/state", uid=uid_login)
+        self.assertEqual(state["event"]["name"], "找回测试宴")
+        # check 现在可以正常登录
+        st, chk, _ = self.raw_call(
+            "GET", "/api/auth/check?nickname=" + urllib.parse.quote("认证测试"), uid=None)
+        self.assertTrue(chk["can_login"])
+        self.assertFalse(chk["needs_setup"])
+        # 4) 全新昵称：check 提示不存在；两次密码不一致 400；注册后换设备可登录
+        st, chk, _ = self.raw_call(
+            "GET", "/api/auth/check?nickname=" + urllib.parse.quote("全新昵称X"), uid=None)
+        self.assertFalse(chk["exists"])
+        self.assertFalse(chk["can_login"])
+        self.assertFalse(chk["needs_setup"])
+        st, err, _ = self.raw_call(
+            "POST", "/api/auth/register",
+            {"nickname": "全新昵称X", "password": "abcd1234", "confirm": "abcd9999"},
+            uid=None)
+        self.assertEqual(st, 400)
+        self.assertIn("不一致", err["error"])
+        st, reg2, uid_x = self.raw_call(
+            "POST", "/api/auth/register",
+            {"nickname": "全新昵称X", "password": "abcd1234", "confirm": "abcd1234"},
+            uid=None)
+        self.assertEqual(st, 200)
+        self.assertFalse(reg2["claimed_legacy"])
+        self.assertTrue(uid_x and len(uid_x) == 32)
+        # 重复注册同昵称 → 409 exists
+        st, dup, _ = self.raw_call(
+            "POST", "/api/auth/register",
+            {"nickname": "全新昵称X", "password": "abcd1234", "confirm": "abcd1234"},
+            uid=None)
+        self.assertEqual(st, 409)
+        self.assertEqual(dup["code"], "exists")
+        st, login2, uid_x2 = self.raw_call(
+            "POST", "/api/auth/login",
+            {"nickname": "全新昵称X", "password": "abcd1234"}, uid=None)
+        self.assertEqual(st, 200)
+        self.assertEqual(uid_x2, uid_x)
+        # 5) 退出登录：清 cookie
+        st, out, _ = self.raw_call("POST", "/api/auth/logout", {}, uid=uid_x)
+        self.assertEqual(st, 200)
+        self.assertFalse(out["logged_in"])
+        # 6) 密码不明文入库
+        conn = J.connect()
+        try:
+            row = conn.execute("SELECT * FROM accounts WHERE uid=?", (uid_x,)).fetchone()
+            self.assertNotEqual(row["pwd_hash"], "abcd1234")
+            self.assertNotIn("abcd1234", row["pwd_hash"])
+        finally:
+            conn.close()
+
 
 import urllib.parse  # noqa: E402
 

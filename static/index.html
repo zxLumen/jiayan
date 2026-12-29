@@ -120,6 +120,9 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
 .inp.full{width:100%;padding:9px 10px;font-size:14px}
 .pager{display:flex;align-items:center;justify-content:center;gap:10px;margin:14px 0 6px;flex-wrap:wrap}
 .rank{font-size:12px;color:var(--muted);margin-right:4px}
+.modal-mask{position:fixed;inset:0;background:rgba(42,35,32,.42);z-index:50;display:none;align-items:center;justify-content:center;padding:16px}
+.modal-mask.show{display:flex}
+.modal-card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 16px 18px;width:min(92vw,380px);box-shadow:0 10px 40px rgba(0,0,0,.18);max-height:92vh;overflow:auto}
 </style>
 </head>
 <body>
@@ -132,6 +135,7 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
         <button class="btn ghost" id="newEventBtn" title="新建家宴">＋</button>
         <button class="btn ghost" id="inviteBtn" title="邀请家人加入" style="display:none">邀请</button>
         <span id="meNick" class="me-nick"></span>
+        <button class="btn ghost" id="authBtn" title="登录 / 退出" style="display:none">登录</button>
       </div>
     </div>
     <div class="tabs">
@@ -214,6 +218,25 @@ footer{color:var(--muted);font-size:11px;text-align:center;padding:6px 0 20px}
   </section>
 </main>
 <footer>食谱语料来自下厨房公开菜谱语料（MIT）· 数据只存在本机</footer>
+<div id="authModal" class="modal-mask">
+  <div class="modal-card">
+    <div style="font-weight:700;font-size:18px" id="am-title">登录</div>
+    <div class="hint" id="am-hint" style="margin:4px 0 6px">输入昵称和密码；没注册过的昵称会自动切换为注册并登录。</div>
+    <label class="fl">昵称 *</label>
+    <input class="inp full" id="am-nick" maxlength="16" placeholder="如：小明" autocomplete="username">
+    <label class="fl">密码 *</label>
+    <input class="inp full" id="am-pwd" type="password" maxlength="64" placeholder="至少 4 位" autocomplete="current-password">
+    <div id="am-confirm-wrap" style="display:none">
+      <label class="fl">再次输入密码 *</label>
+      <input class="inp full" id="am-pwd2" type="password" maxlength="64" placeholder="再输一次相同的密码" autocomplete="new-password">
+    </div>
+    <div style="margin-top:14px;display:flex;gap:8px;align-items:center">
+      <button class="btn primary" id="am-submit">登录</button>
+      <button class="btn" id="am-close">取消</button>
+    </div>
+    <div class="hint" id="am-foot" style="margin:10px 0 0">登录后换设备 / 清缓存也能找回原来的家宴。</div>
+  </div>
+</div>
 <div id="toast"></div>
 <script>
 (function(){
@@ -233,7 +256,11 @@ async function api(path, opts){
   const r = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts||{}));
   const ct = r.headers.get('content-type')||'';
   const data = ct.includes('json') ? await r.json() : await r.text();
-  if(!r.ok) throw new Error((data && data.error) || ('请求失败 '+r.status));
+  if(!r.ok){
+    const err = new Error((data && data.error) || ('请求失败 '+r.status));
+    if(data && data.code) err.code = data.code;
+    throw err;
+  }
   return data;
 }
 
@@ -244,9 +271,19 @@ async function loadState(eventId){
   state.me = d.me || {uid:'', nickname:''};
   state.corpus = d.corpus_count || 0;
   curEventId = d.event ? d.event.id : null;
+  updateAuthBtn();
+  if (!state.me.logged_in) { showOnboarding(); return; }
   if (pendingInvite) { await showJoinCard(); return; }
   if (!state.event) { showOnboarding(); return; }
   enterApp();
+}
+
+function updateAuthBtn(){
+  const b = $('#authBtn'); if(!b) return;
+  b.style.display = '';
+  const logged = !!(state.me && state.me.logged_in);
+  b.textContent = logged ? '退出' : '登录';
+  b.title = logged ? '退出登录' : '登录 / 注册';
 }
 
 function showOnboarding(){
@@ -255,10 +292,14 @@ function showOnboarding(){
   $('#invitePanel').style.display = 'none';
   document.querySelectorAll('main > section').forEach(s=>s.classList.remove('active'));
   $('#joinCard').style.display = 'none';
-  $('#createCard').style.display = 'block';
-  $('#meNick').textContent = ''; $('#inviteBtn').style.display = 'none';
-  $('#c-nick').value = ''; $('#c-name').value = '';
+  const logged = !!(state.me && state.me.logged_in);
+  $('#createCard').style.display = logged ? 'block' : 'none';
+  $('#meNick').textContent = logged ? (state.me.account_nickname || state.me.nickname || '') : '';
+  $('#inviteBtn').style.display = 'none';
+  $('#c-nick').value = logged ? (state.me.account_nickname || state.me.nickname || '') : '';
+  $('#c-name').value = '';
   $('#c-date').value = new Date().toISOString().slice(0,10);
+  if(!logged) openAuthModal(false, state.me.nickname || '');
 }
 
 async function showJoinCard(){
@@ -272,7 +313,7 @@ async function showJoinCard(){
   try{
     const info = await api('/api/invite/'+encodeURIComponent(pendingInvite));
     $('#inviteInfo').innerHTML = `邀请你加入 <b>「${esc(info.event_name)}」</b>${info.owner_nickname?` · 创建人 ${esc(info.owner_nickname)}`:''} · 已有 ${info.member_count} 人`;
-    $('#joinNick').value = '';
+    $('#joinNick').value = (state.me && (state.me.account_nickname || state.me.nickname)) || '';
   }catch(err){
     pendingInvite = '';
     history.replaceState({}, '', '/');
@@ -316,6 +357,118 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
 }));
 
 $('#eventSel').addEventListener('change', e => { loadState(+e.target.value); });
+
+/* ---- 登录 / 注册（简化版：昵称 + 密码，昵称不存在自动切注册） ---- */
+let authMode = 'login';
+let authCheckTimer = null;
+let authCheckSeq = 0;
+function setAuthMode(mode, nickname){
+  authMode = mode;
+  const wrap = $('#am-confirm-wrap');
+  const sub = $('#am-submit');
+  if(mode === 'login'){
+    wrap.style.display = 'none';
+    sub.textContent = '登录';
+    $('#am-title').textContent = '登录';
+    $('#am-pwd').setAttribute('autocomplete', 'current-password');
+    $('#am-hint').textContent = '输入昵称和密码，登录后找回原来的家宴。';
+    $('#am-foot').textContent = '换设备 / 清缓存也能用昵称+密码找回原来的家宴。';
+  } else if(mode === 'claim'){
+    wrap.style.display = 'block';
+    sub.textContent = '设置密码并登录';
+    $('#am-title').textContent = '首次设置密码并登录';
+    $('#am-pwd').setAttribute('autocomplete', 'new-password');
+    $('#am-hint').textContent = '该昵称已有家宴记录但还没设密码，再输一次密码即可找回原来的家宴。';
+    $('#am-foot').textContent = '密码长度 4–64 位；设置后请记好，换设备登录要用。';
+  } else {
+    wrap.style.display = 'block';
+    sub.textContent = '注册并登录';
+    $('#am-title').textContent = '注册并登录';
+    $('#am-pwd').setAttribute('autocomplete', 'new-password');
+    $('#am-hint').textContent = '昵称「' + (nickname || '') + '」还没注册，再输一次密码即可自动注册并登录。';
+    $('#am-foot').textContent = '密码长度 4–64 位；注册后换设备也能用昵称+密码登录。';
+  }
+}
+function openAuthModal(dismissable, prefillNick){
+  $('#authModal').classList.add('show');
+  $('#am-close').style.display = dismissable ? '' : 'none';
+  $('#am-nick').value = prefillNick || '';
+  $('#am-pwd').value = '';
+  $('#am-pwd2').value = '';
+  setAuthMode('login', '');
+  if(prefillNick) checkNickname();
+  setTimeout(()=>{ const el = prefillNick ? $('#am-pwd') : $('#am-nick'); el.focus(); }, 0);
+}
+async function checkNickname(){
+  const nickname = $('#am-nick').value.trim();
+  const seq = ++authCheckSeq;
+  if(!nickname){ setAuthMode('login', ''); return; }
+  try{
+    const d = await api('/api/auth/check?nickname=' + encodeURIComponent(nickname));
+    if(seq !== authCheckSeq) return;
+    if(d.can_login) setAuthMode('login', d.nickname || nickname);
+    else if(d.needs_setup) setAuthMode('claim', d.nickname || nickname);
+    else setAuthMode('register', nickname);
+  }catch(err){ /* 检查失败保持当前模式，提交时再兜底 */ }
+}
+$('#am-nick').addEventListener('input', ()=>{
+  clearTimeout(authCheckTimer);
+  authCheckTimer = setTimeout(checkNickname, 280);
+});
+$('#am-nick').addEventListener('blur', ()=>{ clearTimeout(authCheckTimer); checkNickname(); });
+$('#am-pwd').addEventListener('keydown', e=>{ if(e.key === 'Enter'){ if(authMode !== 'login' && $('#am-confirm-wrap').style.display !== 'none') $('#am-pwd2').focus(); else submitAuth(); } });
+$('#am-pwd2').addEventListener('keydown', e=>{ if(e.key === 'Enter') submitAuth(); });
+$('#am-submit').addEventListener('click', submitAuth);
+$('#am-close').addEventListener('click', ()=>$('#authModal').classList.remove('show'));
+async function submitAuth(){
+  const nickname = $('#am-nick').value.trim();
+  const password = $('#am-pwd').value;
+  if(!nickname){ toast('请输入昵称'); $('#am-nick').focus(); return; }
+  if(!password){ toast('请输入密码'); $('#am-pwd').focus(); return; }
+  const btn = $('#am-submit'); btn.disabled = true;
+  try{
+    if(authMode === 'login'){
+      try{
+        await api('/api/auth/login', {method:'POST', body: JSON.stringify({nickname, password})});
+      }catch(err){
+        if(err.code === 'not_found'){
+          setAuthMode('register', nickname);
+          toast('该昵称还没注册，请再输入一次密码完成注册');
+          $('#am-pwd2').focus();
+          return;
+        }
+        toast(err.message); return;
+      }
+    } else {
+      const pwd2 = $('#am-pwd2').value;
+      if(password.length < 4){ toast('密码至少 4 位'); $('#am-pwd').focus(); return; }
+      if(password !== pwd2){ toast('两次输入的密码不一致'); $('#am-pwd2').focus(); return; }
+      try{
+        await api('/api/auth/register', {method:'POST', body: JSON.stringify({nickname, password, confirm: pwd2})});
+      }catch(err){
+        if(err.code === 'exists'){
+          setAuthMode('login', nickname);
+          toast('该昵称已注册，请输入密码直接登录');
+          $('#am-pwd').focus();
+        } else toast(err.message);
+        return;
+      }
+    }
+    $('#authModal').classList.remove('show');
+    await loadState();
+    toast((authMode === 'login' ? '已登录：' : '已注册并登录：') + nickname);
+  }catch(err){ toast(err.message); }
+  finally{ btn.disabled = false; }
+}
+$('#authBtn').addEventListener('click', async ()=>{
+  if(state.me && state.me.logged_in){
+    if(!confirm('退出登录？下次需要昵称 + 密码重新登录。')) return;
+    try{ await api('/api/auth/logout', {method:'POST', body:'{}'}); }catch(err){}
+    location.href = '/';
+  } else {
+    openAuthModal(true, state.me.nickname || '');
+  }
+});
 
 /* ---- 访客昵称 / 创建 / 加入 ---- */
 $('#createBtn').addEventListener('click', async ()=>{
