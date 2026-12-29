@@ -651,6 +651,10 @@ def _migrate(conn: sqlite3.Connection):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_heat ON recipes(heat DESC)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_xcf_heat"
                  " ON recipes(source, heat DESC, id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_owner_uid ON recipes(owner_uid)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_recipes_owner_event ON recipes(owner_event_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_members_uid ON event_members(uid)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts)")
     ecols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
     for col, ddl in (("owner_uid", "TEXT"), ("invite_token", "TEXT")):
         if col not in ecols:

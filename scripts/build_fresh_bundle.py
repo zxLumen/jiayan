@@ -51,6 +51,12 @@ def referenced_xcf_ids():
 def main():
     catalog = [l.strip() for l in open(os.path.join(FRESH, "catalog.txt"),
                                       encoding="utf-8") if l.strip()]
+    # 热度榜 10 万的 id 也算目录（有详情的进 details_all，无详情的走 rank_cards 卡片）
+    rank_path = os.path.join(FRESH, "rank_cards.jsonl.gz")
+    if os.path.exists(rank_path):
+        catalog += [str(json.loads(l)["id"]) for l in gzip.open(rank_path, "rt", encoding="utf-8")
+                    if l.strip()]
+        catalog = list(dict.fromkeys(catalog))
     old = load_jsonl(OLD_DETAILS)
     new = load_jsonl(NEW_DETAILS)
     extra = []
